@@ -64,8 +64,12 @@ class HealthDatabase {
       for (final note in await source.notes()) {
         await noteRepo.add(note);
       }
+      final hasImpedance = await source.hasWeightImpedance();
       for (final weight in await source.weights()) {
-        await weightRepo.add(weight);
+        await weightRepo.restoreLegacyWeight(
+          weight,
+          hasImpedance: hasImpedance,
+        );
       }
       for (final intake in await source.intakes()) {
         await intakeRepo.add(intake);

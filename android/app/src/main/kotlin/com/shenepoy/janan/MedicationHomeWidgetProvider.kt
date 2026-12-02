@@ -39,6 +39,9 @@ class MedicationHomeWidgetProvider : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
+        if (intent.action == Intent.ACTION_TIMEZONE_CHANGED) {
+            MedicationReminderRefreshJob.schedule(context)
+        }
         // Cold boot drops AlarmManager timers. Redraw from the saved dose
         // times and schedule the next refresh. Dose notifications are restored
         // separately by ScheduledNotificationBootReceiver.

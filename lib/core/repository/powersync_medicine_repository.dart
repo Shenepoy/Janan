@@ -4,7 +4,6 @@ import 'package:blood_pressure_app/core/database/health_write.dart';
 import 'package:blood_pressure_app/core/repository/medication_snapshots.dart';
 import 'package:blood_pressure_app/core/repository/observe_repository.dart';
 import 'package:blood_pressure_app/domain/domain.dart';
-import 'package:powersync/powersync.dart';
 import 'package:sqlite_async/sqlite_async.dart';
 import 'package:uuid/uuid.dart';
 
@@ -12,7 +11,7 @@ import 'package:uuid/uuid.dart';
 class PowerSyncMedicineRepository extends MedicineRepository {
   PowerSyncMedicineRepository(this._db);
 
-  final PowerSyncDatabase _db;
+  final SqliteWriteContext _db;
   final _uuid = const Uuid();
   final _controller = StreamController<Medicine?>.broadcast();
 

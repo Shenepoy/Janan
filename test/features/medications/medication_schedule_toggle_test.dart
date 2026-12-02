@@ -145,7 +145,7 @@ void main() {
   });
 }
 
-class _DelayedSchedules implements MedicationScheduleRepository {
+class _DelayedSchedules extends MedicationScheduleRepository {
   _DelayedSchedules(
     MedicationScheduleState state, {
     this.failSave = false,
@@ -175,6 +175,10 @@ class _DelayedSchedules implements MedicationScheduleRepository {
 
   @override
   Future<List<MedicationSchedule>> getAll() async => [schedule];
+
+  @override
+  Future<List<DoseOccurrence>> getExistingOccurrences(DateRange range) async =>
+      [];
 
   @override
   Future<MedicationSchedule> save(MedicationSchedule value) async {

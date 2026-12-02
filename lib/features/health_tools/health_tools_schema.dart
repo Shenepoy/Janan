@@ -7,5 +7,7 @@ final healthToolTables = [
       const Column.integer('timestamp_unix_s'),
       for (final field in kind.fields)
         if (field.numeric) Column.real(field.name) else Column.text(field.name),
+      if (kind == HealthToolKind.foodDiary)
+        const Column.text(foodDiaryScaledFrom),
     ]),
 ];

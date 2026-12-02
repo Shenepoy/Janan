@@ -2,7 +2,6 @@ import 'dart:convert';
 
 import 'package:blood_pressure_app/components/form_bottom_action.dart';
 import 'package:blood_pressure_app/core/database/db_import.dart';
-import 'package:blood_pressure_app/core/repository/powersync_medicine_intake_repository.dart';
 import 'package:blood_pressure_app/core/repository/repo_context.dart';
 import 'package:blood_pressure_app/core/repository/repository_providers.dart';
 import 'package:blood_pressure_app/core/widgets/toast.dart';
@@ -12,6 +11,7 @@ import 'package:blood_pressure_app/features/export_import/ui/import_preview_dial
 import 'package:blood_pressure_app/features/medications/medication_reminder_providers.dart';
 import 'package:blood_pressure_app/features/medications/medication_reminders_screens.dart';
 import 'package:blood_pressure_app/features/settings/app_settings.dart';
+import 'package:blood_pressure_app/logging.dart';
 import 'package:blood_pressure_app/model/combined_entry.dart';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:file_picker/file_picker.dart';
@@ -84,25 +84,31 @@ class ImportButton extends ConsumerWidget {
         case 'db':
           final bytes = kIsWeb ? await file.readAsBytes() : null;
           if (!context.mounted) return;
-          var count = 0;
+          final pressure = context.bpRepo;
+          final weight = context.weightRepo;
+          final int count;
           try {
             count = await importMeasurementDatabase(
               path: kIsWeb ? null : file.path,
               bytes: bytes,
               targetDatabase: context.healthDatabase,
-              bpRepo: context.bpRepo,
-              noteRepo: context.noteRepo,
-              intakeRepo: context.intakeRepo,
-              medRepo: context.medRepo,
-              weightRepo: context.weightRepo,
+              onBloodPressureImported: pressure.notifyExternalWrite,
+              onWeightImported: weight.notifyExternalWrite,
             );
-            if (!context.mounted) return;
+          } catch (error, stackTrace) {
+            Log.warning(
+              'Database import failed',
+              error: error,
+              stackTrace: stackTrace,
+            );
+            if (context.mounted) context.showError('errNotImportable'.tr());
+            return;
+          }
+          if (!context.mounted) return;
+          try {
             await context.medCache.reload();
             if (!context.mounted) return;
-            final intakes = context.intakeRepo;
-            if (intakes is PowerSyncMedicineIntakeRepository) {
-              intakes.notifyExternalWrite();
-            }
+            context.intakeRepo.notifyExternalWrite();
             ref.invalidate(medicationSchedulesProvider);
             ref.invalidate(medicationDayProvider);
             ref.invalidate(todayMedicationOccurrencesProvider);
@@ -111,9 +117,12 @@ class ImportButton extends ConsumerWidget {
               ref.read(medicationScheduleRepositoryProvider),
               context.readAppSettings(),
             );
-          } catch (e) {
-            if (context.mounted) context.showError('errNotImportable'.tr());
-            return;
+          } catch (error, stackTrace) {
+            Log.warning(
+              'Post-import refresh failed',
+              error: error,
+              stackTrace: stackTrace,
+            );
           }
           if (!context.mounted) return;
           context.showSuccess(

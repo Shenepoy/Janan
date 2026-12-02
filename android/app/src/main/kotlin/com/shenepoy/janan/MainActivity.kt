@@ -2,20 +2,15 @@ package com.shenepoy.janan
 
 import android.Manifest
 import android.app.LocaleManager
-import android.appwidget.AppWidgetManager
-import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.os.LocaleList
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import com.dexterous.flutterlocalnotifications.FlutterLocalNotificationsPlugin
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -67,21 +62,7 @@ open class MainActivity: FlutterFragmentActivity() {
         // Serial across alarm changes and widget drawing. Permission dialogs
         // still run on main through the notification handler's dispatcher.
         val reminderQueue = messenger.makeBackgroundTaskQueue()
-        val notifications = flutterEngine.plugins.get(FlutterLocalNotificationsPlugin::class.java)
-            as? FlutterLocalNotificationsPlugin
-        if (notifications != null) {
-            val mainHandler = Handler(Looper.getMainLooper())
-            MethodChannel(
-                messenger,
-                "dexterous.com/flutter/local_notifications",
-                StandardMethodCodec.INSTANCE,
-                reminderQueue,
-            ).setMethodCallHandler(
-                ReminderNotificationHandler(notifications) { action ->
-                    mainHandler.post { action() }
-                },
-            )
-        }
+        configureMedicationReminderChannels(applicationContext, flutterEngine, reminderQueue)
 
         MethodChannel(messenger, "com.shenepoy.janan/water_reminders",
             StandardMethodCodec.INSTANCE, reminderQueue).setMethodCallHandler { call, result ->
@@ -153,29 +134,6 @@ open class MainActivity: FlutterFragmentActivity() {
                     val visible = call.argument<Boolean>("visible") ?: true
                     hideStatusBarForCompactLandscape = !visible
                     setStatusBarVisible(visible)
-                    result.success(null)
-                }
-                else -> result.notImplemented()
-            }
-        }
-
-        MethodChannel(
-            messenger,
-            "com.shenepoy.janan/medication_widget",
-            StandardMethodCodec.INSTANCE,
-            reminderQueue,
-        ).setMethodCallHandler { call, result ->
-            when (call.method) {
-                "update" -> {
-                    val summary = call.argument<String>("summary") ?: "[]"
-                    getSharedPreferences("medication_widget", MODE_PRIVATE)
-                        .edit()
-                        .putString("summary", summary)
-                        .apply()
-                    val manager = AppWidgetManager.getInstance(this)
-                    val provider = ComponentName(this, MedicationHomeWidgetProvider::class.java)
-                    val ids = manager.getAppWidgetIds(provider)
-                    MedicationHomeWidgetProvider().onUpdate(this, manager, ids)
                     result.success(null)
                 }
                 else -> result.notImplemented()

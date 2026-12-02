@@ -1,10 +1,12 @@
 import 'dart:convert';
 
 import 'package:blood_pressure_app/core/database/backup_reader.dart'
-    show BackupQuery;
+    show BackupQuery, readBackupTable;
 import 'package:blood_pressure_app/core/database/health_write.dart';
+import 'package:blood_pressure_app/core/repository/medication_occurrence_storage.dart';
 import 'package:blood_pressure_app/core/repository/medication_snapshots.dart';
 import 'package:blood_pressure_app/core/repository/powersync_medicine_repository.dart';
+import 'package:blood_pressure_app/domain/domain.dart';
 import 'package:powersync/powersync.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:sqlite_async/sqlite_async.dart';
@@ -13,36 +15,40 @@ import 'package:uuid/uuid.dart';
 /// Restores the medication graph in one transaction. Foreign identities are
 /// remapped when an equivalent catalog entry already exists at the destination.
 /// Re-importing the same backup retains the same schedule/occurrence identities.
-Future<int> importMedicationBackup(Database source, PowerSyncDatabase target) =>
-    importMedicationBackupQuery(source.rawQuery, target);
-
-Future<int> importMedicationBackupQuery(
-  BackupQuery query,
+Future<int> importMedicationBackup(
+  Database source,
   PowerSyncDatabase target,
-) async {
-  Future<List<Map<String, Object?>>> rows(String table) async {
-    final found = await query(
-      "SELECT name FROM sqlite_master WHERE name = ? AND type IN ('table', 'view')",
-      [table],
-    );
-    return found.isEmpty ? [] : query('SELECT * FROM $table');
-  }
+) async => (await importMedicationBackupQuery(source.rawQuery, target)).count;
 
-  final medicines = await rows('medicines');
-  final schedules = await rows('medication_schedules');
-  final occurrences = await rows('dose_occurrences');
-  final intakes = await rows('intakes');
-  final blacklist = await rows('ble_blacklist');
+Future<({int count, Map<String, String> medicineIds})>
+importMedicationBackupQuery(
+  BackupQuery query,
+  SqliteWriteContext target,
+) async {
+  final medicines = await readBackupTable(query, 'medicines');
+  final schedules = await readBackupTable(query, 'medication_schedules');
+  final occurrences = await readBackupTable(query, 'dose_occurrences');
+  final intakes = await readBackupTable(query, 'intakes');
+  final blacklist = await readBackupTable(query, 'ble_blacklist');
   return writeHealthTransaction(target, (tx) async {
+    if (occurrences.isNotEmpty) await repairMedicationDoseIds(tx);
     final medicineIds = <String, String>{};
     final medicineRows = <String, Map<String, Object?>>{};
     for (final row in medicines) {
       final sourceId = row['id'] as String;
-      final medicine = medicineFromStorageRow({
-        ...row,
-        'med_id': null,
-      }, unitKey: 'dose_unit');
-      final existing = await medicineIdFor(tx, medicine, includeRemoved: true);
+      final medicine = medicineFromStorageRow(
+        {...row, 'med_id': sourceId},
+        unitKey: 'dose_unit',
+        validateBackup: true,
+      );
+      final existing =
+          await medicineIdFor(tx, medicine, includeRemoved: true) ??
+          await medicineIdFor(
+            tx,
+            medicine,
+            includeRemoved: true,
+            matchIdentity: false,
+          );
       final values = {
         for (final key in [
           'designation',
@@ -56,8 +62,8 @@ Future<int> importMedicationBackupQuery(
       };
       final id = existing ?? sourceId;
       if (existing != null) {
-        // An active backup revives an equivalent deleted catalog entry; an
-        // older removed backup never hides an entry currently in use.
+        // A stable ID or equivalent foreign medicine keeps its local details.
+        // Active backups can revive it, but removed backups cannot hide it.
         if (values['removed'] == 0) {
           await tx.execute('UPDATE medicines SET removed = 0 WHERE id = ?', [
             id,
@@ -75,6 +81,14 @@ Future<int> importMedicationBackupQuery(
     for (final row in schedules) {
       final medId = medicineIds[row['med_id']];
       if (medId == null) throw StateError('Backup reminder has no medicine');
+      final medicine = medicineRows[row['med_id']]!;
+      medicationScheduleFromStorageRow({
+        ...row,
+        'designation': medicine['designation'],
+        'color': medicine['color'],
+        'default_dose_mg': medicine['default_dose_mg'],
+        'medicine_unit': medicine['dose_unit'],
+      }, validateBackup: true);
       final values = {
         for (final key in [
           'dose_amount',
@@ -115,16 +129,26 @@ Future<int> importMedicationBackupQuery(
       scheduleRows[sourceId] = row;
     }
     final occurrenceIds = <String, String>{};
+    final intakeIdsByOccurrence = <String, String>{
+      for (final intake in intakes)
+        if (intake['occurrence_id'] is String && intake['dosis_mg'] != null)
+          intake['occurrence_id'] as String: intake['id'] as String,
+    };
     for (final row in occurrences) {
       final oldSchedule = row['schedule_id'] as String;
       final scheduleId = scheduleIds[oldSchedule];
       if (scheduleId == null) throw StateError('Backup dose has no reminder');
       final sourceId = row['id'] as String;
+      final storedId = storedMedicationDoseId(
+        sourceId,
+        oldSchedule,
+        row['local_key'],
+      );
       final id = scheduleId == oldSchedule
-          ? sourceId
-          : sourceId.startsWith('$oldSchedule.')
-          ? '$scheduleId${sourceId.substring(oldSchedule.length)}'
-          : _derivedId('occurrence/$scheduleId/$sourceId');
+          ? storedId
+          : storedId.startsWith('$oldSchedule.')
+          ? '$scheduleId${storedId.substring(oldSchedule.length)}'
+          : _derivedId('occurrence/$scheduleId/$storedId');
       final plan = scheduleRows[oldSchedule]!;
       final med = medicineRows[plan['med_id']]!;
       final snapshot = row['instruction_snapshot_json'];
@@ -142,22 +166,64 @@ Future<int> importMedicationBackupQuery(
       instruction['schedule_id'] = scheduleId;
       instruction['med_id'] =
           medicineIds[instruction['med_id']] ?? medicineIds[plan['med_id']];
+      var status = row['status'];
+      if (!const {
+        'pending',
+        'unrecorded',
+        'snoozed',
+        'taken',
+        'skipped',
+      }.contains(status)) {
+        throw const FormatException('Invalid medication dose outcome');
+      }
+      final sourceIntakeId = intakeIdsByOccurrence[sourceId];
+      if (status == 'taken' && sourceIntakeId != null) {
+        final local = await tx.getOptional(
+          'SELECT occurrence_id FROM intakes WHERE id = ?',
+          [sourceIntakeId],
+        );
+        final assignedDose = local?['occurrence_id'];
+        // A stable intake already linked elsewhere cannot prove a second take.
+        if (assignedDose != null && assignedDose != id) status = 'pending';
+      }
+      final incomingCompleted = status == 'taken' || status == 'skipped';
+      if (incomingCompleted) {
+        medicationScheduleFromStorageRow({
+          ...plan,
+          'designation': med['designation'],
+          'color': med['color'],
+          'default_dose_mg': med['default_dose_mg'],
+          'medicine_unit': med['dose_unit'],
+          ...instruction,
+        }, validateBackup: true);
+      }
       final values = <String, Object?>{
         for (final key in [
           'local_key',
           'scheduled_unix_s',
-          'status',
           'snooze_until_unix_s',
-          'taken_at_unix_s',
         ])
           key: row[key],
+        'status': status,
+        'taken_at_unix_s': status == 'taken' ? row['taken_at_unix_s'] : null,
         'schedule_id': scheduleId,
         'intake_id': null,
-        'instruction_snapshot_json':
-            const ['taken', 'skipped'].contains(row['status'])
+        'instruction_snapshot_json': incomingCompleted
             ? encodeInstructionSnapshot(instruction)
             : null,
       };
+      if (status == 'pending' || status == 'snoozed') {
+        final slot = parseMedicationDoseOccurrenceId(id);
+        if (slot != null && slot.scheduleId == scheduleId) {
+          values['scheduled_unix_s'] = medicationDoseClockTime(
+            slot.day,
+            slot.minute,
+          ).secondsSinceEpoch;
+        }
+      }
+      if (values['scheduled_unix_s'] is! int) {
+        throw const FormatException('Invalid medication dose timestamp');
+      }
       final existing = await tx.getAll(
         'SELECT status FROM dose_occurrences WHERE id = ?',
         [id],
@@ -169,8 +235,8 @@ Future<int> importMedicationBackupQuery(
       // existing completed outcomes remain authoritative on conflicts.
       if (existing.isEmpty ||
           (!completed &&
-              (const ['taken', 'skipped'].contains(row['status']) ||
-                  (row['status'] == 'snoozed' && oldStatus == 'pending')))) {
+              (incomingCompleted ||
+                  (status == 'snoozed' && oldStatus == 'pending')))) {
         await _upsertRow(tx, 'dose_occurrences', id, values);
       }
       occurrenceIds[sourceId] = id;
@@ -181,50 +247,72 @@ Future<int> importMedicationBackupQuery(
       final medId = medicineIds[row['med_id']];
       if (medId == null) throw StateError('Backup intake has no medicine');
       final oldOccurrence = row['occurrence_id'] as String?;
-      final occurrenceId = oldOccurrence == null
+      var occurrenceId = oldOccurrence == null
           ? null
           : occurrenceIds[oldOccurrence];
-      if (oldOccurrence != null && occurrenceId == null) {
-        throw StateError('Backup intake has no dose');
-      }
+      // Older bulk deletions left intake links to removed occurrences.
+      // Keep recorded intakes when their dose is absent or its saved outcome
+      // differs from the backup. Only a taken outcome may link an intake.
       if (occurrenceId != null) {
         final outcome = await tx.getAll(
           'SELECT status FROM dose_occurrences WHERE id = ?',
           [occurrenceId],
         );
-        if (outcome.single['status'] != 'taken') continue;
+        if (outcome.single['status'] != 'taken') occurrenceId = null;
       }
       final existing = occurrenceId != null
           ? await tx.getAll('SELECT id FROM intakes WHERE occurrence_id = ?', [
               occurrenceId,
             ])
-          : await tx.getAll(
-              'SELECT id FROM intakes WHERE med_id = ? AND timestamp_unix_s = ? AND occurrence_id IS NULL',
-              [medId, row['timestamp_unix_s']],
-            );
+          : const <Map<String, Object?>>[];
       final med = medicineRows[row['med_id']]!;
+      final snapshot = row['medicine_snapshot_json'];
+      if (snapshot != null && snapshot is! String) {
+        throw const FormatException('Invalid intake medicine snapshot');
+      }
+      final recordedMedicine = decodeMedicineSnapshot(snapshot, {
+        ...med,
+        'med_id': medId,
+        'medicine_unit': med['dose_unit'],
+      }, validateBackup: true);
       final values = {
         'timestamp_unix_s': row['timestamp_unix_s'],
         'dosis_mg': row['dosis_mg'],
         'med_id': medId,
         'occurrence_id': occurrenceId,
-        'medicine_snapshot_json':
-            row['medicine_snapshot_json'] ??
-            encodeMedicineSnapshot(
-              medicineFromStorageRow({
-                ...med,
-                'med_id': medId,
-              }, unitKey: 'dose_unit'),
-            ),
+        'medicine_snapshot_json': encodeMedicineSnapshot(recordedMedicine),
       };
+      // The intake UUID survives edits and reminder deletion. Keep the local
+      // record, and restore a missing link if the incoming occurrence is known.
       final id = existing.isNotEmpty
           ? existing.first['id'] as String
-          : await _availableId(tx, 'intakes', row['id'] as String, values);
-      await _insertMissing(tx, 'intakes', id, values);
+          : row['id'] as String;
+      final local = await tx.getOptional(
+        'SELECT occurrence_id, timestamp_unix_s FROM intakes WHERE id = ?',
+        [id],
+      );
+      if (local == null) {
+        await _insertMissing(tx, 'intakes', id, values);
+      } else if (occurrenceId != null) {
+        final localOccurrence = local['occurrence_id'];
+        if (localOccurrence != null && localOccurrence != occurrenceId) {
+          continue;
+        }
+        if (localOccurrence == null) {
+          await tx.execute(
+            'UPDATE intakes SET occurrence_id = ? WHERE id = ?',
+            [occurrenceId, id],
+          );
+        }
+      }
       if (occurrenceId != null) {
         await tx.execute(
-          'UPDATE dose_occurrences SET intake_id = ? WHERE id = ?',
-          [id, occurrenceId],
+          'UPDATE dose_occurrences SET intake_id = ?, taken_at_unix_s = ? WHERE id = ?',
+          [
+            id,
+            local?['timestamp_unix_s'] ?? row['timestamp_unix_s'],
+            occurrenceId,
+          ],
         );
       }
       count++;
@@ -247,7 +335,7 @@ Future<int> importMedicationBackupQuery(
         await _insertMissing(tx, 'ble_blacklist', id, values);
       }
     }
-    return count;
+    return (count: count, medicineIds: medicineIds);
   });
 }
 

@@ -1,5 +1,10 @@
 import 'package:blood_pressure_app/features/health_tools/tool_field.dart';
 
+/// Identifies the reusable base for a diary entry logged with a multiplier.
+const foodDiaryScaledFrom = 'scaled_from_food_id';
+const foodNutrients = ['calories', 'protein', 'carbs', 'fat'];
+const foodPortionFields = ['food', 'portion', ...foodNutrients];
+
 enum HealthToolKind {
   foodDiary('food_diary', [
     ToolField('food', required: true),
@@ -86,4 +91,10 @@ enum HealthToolKind {
   const HealthToolKind(this.table, this.fields);
   final String table;
   final List<ToolField> fields;
+
+  Iterable<String> get storageFields sync* {
+    yield 'timestamp_unix_s';
+    yield* fields.map((field) => field.name);
+    if (this == foodDiary) yield foodDiaryScaledFrom;
+  }
 }

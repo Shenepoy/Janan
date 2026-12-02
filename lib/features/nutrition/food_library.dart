@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:blood_pressure_app/core/database/health_write.dart';
 import 'package:blood_pressure_app/features/health_tools/health_tool_kind.dart';
@@ -7,8 +8,8 @@ import 'package:powersync/powersync.dart';
 import 'package:sqlite_async/sqlite_async.dart';
 import 'package:uuid/uuid.dart';
 
-const foodNutrients = ['calories', 'protein', 'carbs', 'fat'];
-const foodDetails = ['food', 'portion', ...foodNutrients, 'note'];
+const foodDetails = [...foodPortionFields, 'note'];
+const _foodIdVersion = 2;
 
 /// A reusable portion. Nutrition belongs to this portion, never to 100 g
 /// unless the user explicitly entered a 100 g portion.
@@ -20,10 +21,20 @@ class LibraryFood {
   final bool favorite;
   String get name => data['food'] as String;
   String get portion => data['portion'] as String? ?? '';
-  String get id => const Uuid().v5(
+  String get _nameKey => name.trim().toLowerCase();
+
+  late final String id = const Uuid().v5(
     Namespace.url.value,
-    'janan:food:${name.trim().toLowerCase()}',
+    'janan:food-portion:v$_foodIdVersion:${jsonEncode([_nameKey, portion.trim().toLowerCase(), for (final key in foodNutrients) _nutrientKey(data[key] as num?)])}',
   );
+
+  // IEEE-754 bytes avoid runtime-dependent JSON number formatting.
+  String? _nutrientKey(num? value) {
+    if (value == null) return null;
+    final bytes = ByteData(8)
+      ..setFloat64(0, value == 0 ? 0.0 : value.toDouble());
+    return base64UrlEncode(bytes.buffer.asUint8List());
+  }
 }
 
 class FoodSelection {
@@ -76,16 +87,14 @@ class FoodLibrary {
     );
     final byId = <String, LibraryFood>{};
     for (final row in saved) {
-      final food = LibraryFood(
-        Map<String, Object?>.from(
-          jsonDecode(row['data_json'] as String) as Map,
-        ),
-        favorite: row['favorite'] == 1,
-      );
-      byId[food.id] = food;
+      final food = _foodFromStorage(row);
+      if (row['id'] == food.id || !byId.containsKey(food.id)) {
+        byId[food.id] = food;
+      }
     }
-    // Existing diaries become searchable without a destructive migration.
+    final savedIds = {...byId.keys, for (final row in saved) row['id']};
     for (final row in await _tools.list(HealthToolKind.foodDiary)) {
+      if (savedIds.contains(row[foodDiaryScaledFrom])) continue;
       final food = LibraryFood(row);
       byId.putIfAbsent(food.id, () => food);
     }
@@ -113,16 +122,52 @@ class FoodLibrary {
     FoodSelection(food).values(DateTime(2026), 'breakfast'),
   );
 
+  /// Replaces older portion and name IDs without losing favorites or lineage.
+  Future<void> _normalizeStoredFoodIds(SqliteWriteContext tx) async {
+    final rows = await tx.getAll(
+      'SELECT id, data_json FROM nutrition_foods WHERE id_version IS NULL '
+      'ORDER BY updated_unix_s DESC, id',
+    );
+    for (final row in rows) {
+      final oldId = row['id'] as String;
+      final food = _foodFromStorage(row);
+      if (oldId == food.id) {
+        await tx.execute('UPDATE nutrition_foods SET id_version=? WHERE id=?', [
+          _foodIdVersion,
+          oldId,
+        ]);
+        continue;
+      }
+      await tx.execute(
+        'INSERT INTO nutrition_foods(id,data_json,favorite,updated_unix_s,id_version) '
+        'SELECT ?,data_json,favorite,updated_unix_s,? FROM nutrition_foods WHERE id=? '
+        'AND NOT EXISTS (SELECT 1 FROM nutrition_foods WHERE id=?)',
+        [food.id, _foodIdVersion, oldId, food.id],
+      );
+      await tx.execute(
+        'UPDATE food_diary SET $foodDiaryScaledFrom=? WHERE $foodDiaryScaledFrom=?',
+        [food.id, oldId],
+      );
+      await tx.execute('DELETE FROM nutrition_foods WHERE id=?', [oldId]);
+    }
+  }
+
+  LibraryFood _foodFromStorage(Map<String, Object?> row) => LibraryFood(
+    Map<String, Object?>.from(jsonDecode(row['data_json'] as String) as Map),
+    favorite: row['favorite'] == 1,
+  );
+
   Future<void> _storeFood(SqliteWriteContext tx, LibraryFood food) async {
     await tx.execute(
-      'INSERT OR REPLACE INTO nutrition_foods(id,data_json,favorite,updated_unix_s) '
-      'VALUES(?,?,COALESCE((SELECT favorite FROM nutrition_foods WHERE id=?),?),?)',
+      'INSERT OR REPLACE INTO nutrition_foods(id,data_json,favorite,updated_unix_s,id_version) '
+      'VALUES(?,?,COALESCE((SELECT favorite FROM nutrition_foods WHERE id=?),?),?,?)',
       [
         food.id,
         jsonEncode(food.data),
         food.id,
         if (food.favorite) 1 else 0,
         DateTime.now().millisecondsSinceEpoch ~/ 1000,
+        _foodIdVersion,
       ],
     );
   }
@@ -130,6 +175,7 @@ class FoodLibrary {
   Future<void> setFavorite(LibraryFood food, bool favorite) {
     _validateFood(food);
     return writeHealthTransaction(database, (tx) async {
+      await _normalizeStoredFoodIds(tx);
       await _storeFood(tx, food);
       await tx.execute('UPDATE nutrition_foods SET favorite=? WHERE id=?', [
         if (favorite) 1 else 0,
@@ -146,7 +192,13 @@ class FoodLibrary {
     String? saveAs,
   }) async {
     if (items.isEmpty) throw ArgumentError('Empty meal');
-    final values = [for (final item in items) item.values(time, meal)];
+    final values = [
+      for (final item in items)
+        {
+          ...item.values(time, meal),
+          if (item.quantity != 1) foodDiaryScaledFrom: item.food.id,
+        },
+    ];
     for (final item in items) {
       _validateFood(item.food);
     }
@@ -157,10 +209,8 @@ class FoodLibrary {
       throw ArgumentError('Meal name required');
     }
     await writeHealthTransaction(database, (tx) async {
-      final columns = [
-        'timestamp_unix_s',
-        ...HealthToolKind.foodDiary.fields.map((f) => f.name),
-      ];
+      await _normalizeStoredFoodIds(tx);
+      final columns = HealthToolKind.foodDiary.storageFields.toList();
       for (var i = 0; i < values.length; i++) {
         await tx.execute(
           'INSERT INTO food_diary(id,${columns.join(',')}) VALUES(${List.filled(columns.length + 1, '?').join(',')})',
@@ -192,24 +242,36 @@ class FoodLibrary {
     await tx.execute('DELETE FROM nutrition_meals');
   });
 
-  Future<void> restoreFood(Map<String, Object?> row) async {
-    final food = LibraryFood(
-      Map<String, Object?>.from(jsonDecode(row['data_json'] as String) as Map),
-    );
-    _validateFood(food);
-    if (row['favorite'] != 0 && row['favorite'] != 1) {
-      throw ArgumentError('favorite');
-    }
-    await writeHealthTransaction(database, (tx) async {
-      await _storeFood(tx, food);
-      await tx.execute('UPDATE nutrition_foods SET favorite=? WHERE id=?', [
-        row['favorite'],
-        food.id,
-      ]);
+  /// Restores saved bases and returns the identities used by their diary rows.
+  Future<Map<String, String>> restoreFoods(
+    List<Map<String, Object?>> rows, {
+    SqliteWriteContext? transaction,
+  }) async {
+    if (rows.isEmpty) return {};
+    return writeHealthTransaction(transaction ?? database, (tx) async {
+      await _normalizeStoredFoodIds(tx);
+      final ids = <String, String>{};
+      for (final row in rows) {
+        final food = _foodFromStorage(row);
+        _validateFood(food);
+        if (row['favorite'] != 0 && row['favorite'] != 1) {
+          throw ArgumentError('favorite');
+        }
+        await _storeFood(tx, food);
+        await tx.execute('UPDATE nutrition_foods SET favorite=? WHERE id=?', [
+          row['favorite'],
+          food.id,
+        ]);
+        ids[row['id'] as String] = food.id;
+      }
+      return ids;
     });
   }
 
-  Future<void> restoreMeal(Map<String, Object?> row) async {
+  Future<void> restoreMeal(
+    Map<String, Object?> row, {
+    SqliteWriteContext? transaction,
+  }) async {
     final items = decodeItems(row['items_json'] as String);
     final name = row['name'] as String;
     if (items.isEmpty || name.trim().isEmpty || name.length > 200) {
@@ -221,7 +283,7 @@ class FoodLibrary {
         item.values(DateTime(2026), 'breakfast'),
       );
     }
-    await writeHealthTransaction(database, (tx) async {
+    await writeHealthTransaction(transaction ?? database, (tx) async {
       await tx.execute(
         'INSERT OR REPLACE INTO nutrition_meals(id,name,items_json,updated_unix_s) VALUES(?,?,?,?)',
         [row['id'], name, row['items_json'], row['updated_unix_s']],

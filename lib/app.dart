@@ -25,6 +25,7 @@ import 'package:blood_pressure_app/features/health_connect/health_connect_screen
 import 'package:blood_pressure_app/features/health_connect/sync_model.dart';
 import 'package:blood_pressure_app/features/health_connect/weight_sync_model.dart';
 import 'package:blood_pressure_app/features/input/forms/add_entry_form.dart';
+import 'package:blood_pressure_app/features/medications/medication_dose_alarms.dart';
 import 'package:blood_pressure_app/features/medications/medication_reminder_providers.dart';
 import 'package:blood_pressure_app/features/medications/medication_reminder_runtime.dart';
 import 'package:blood_pressure_app/features/medications/medication_reminders_screens.dart';
@@ -288,81 +289,6 @@ class _AppState extends ConsumerState<App> with Loggable {
 
     if (!mounted) return;
     final hc = ref.read(appSettingsProvider);
-    if (!kIsWeb && hc.useHealthConnect && hc.syncOnAppStart) {
-      if (hc.bloodPressureEnabled && hc.syncPressureMeasurements) {
-        logInfo('Syncing blood pressure measurements');
-        await BPSyncModel(bpRepo: _bpRepo!, health: Health()).sync();
-      }
-      if (!mounted) return;
-      if (hc.weightInput && hc.syncWeightMeasurements) {
-        logInfo('Syncing weight measurements');
-        await WeightSyncModel(
-          weightRepo: _weightRepo!,
-          health: Health(),
-        ).sync();
-      }
-    }
-
-    if (!mounted) return;
-    if (!kIsWeb && hc.useHealthConnect) {
-      final health = Health();
-      if (hc.weightInput && hc.syncWeightMeasurements) {
-        _healthSubscriptions.add(
-          _weightRepo!.subscribe().listen((record) async {
-            if (!mounted) return;
-            final current = ref.read(appSettingsProvider);
-            if (record != null &&
-                current.useHealthConnect &&
-                current.weightInput &&
-                current.syncWeightMeasurements) {
-              final canWrite = await health.requestPermissionsIfMissing([
-                HealthDataType.WEIGHT,
-              ], HealthDataAccess.WRITE);
-              if (!mounted) return;
-              if (!canWrite) {
-                logWarning(
-                  'Health Connect weight write permissions not granted',
-                );
-              }
-              await health.writeHealthData(
-                type: HealthDataType.WEIGHT,
-                value: record.weight.kg,
-                startTime: record.time,
-                recordingMethod: RecordingMethod.manual,
-              );
-            }
-          }),
-        );
-      }
-      if (hc.bloodPressureEnabled && hc.syncPressureMeasurements) {
-        _healthSubscriptions.add(
-          _bpRepo!.subscribe().listen((record) async {
-            if (!mounted) return;
-            final current = ref.read(appSettingsProvider);
-            if (record?.sys != null &&
-                record?.dia != null &&
-                current.useHealthConnect &&
-                current.bloodPressureEnabled &&
-                current.syncPressureMeasurements) {
-              final canWrite = await health.requestPermissionsIfMissing([
-                HealthDataType.BLOOD_PRESSURE_SYSTOLIC,
-                HealthDataType.BLOOD_PRESSURE_DIASTOLIC,
-              ], HealthDataAccess.WRITE);
-              if (!mounted) return;
-              if (!canWrite) {
-                logWarning('Health Connect BP write permissions not granted');
-              }
-              await health.writeBloodPressure(
-                systolic: record!.sys!.mmHg,
-                diastolic: record.dia!.mmHg,
-                startTime: record.time,
-              );
-            }
-          }),
-        );
-      }
-    }
-
     AppRoute initialRoute = AppRoute.home;
     if (!hc.onboardingCompleted) {
       initialRoute = AppRoute.onboarding;
@@ -414,6 +340,7 @@ class _AppState extends ConsumerState<App> with Loggable {
       await syncMedicationReminders(
         ref.read(medicationScheduleRepositoryProvider),
         hc,
+        atStartup: true,
       );
     } catch (e, stack) {
       logWarning('Medication reminder refresh failed: $e\n$stack');
@@ -421,9 +348,202 @@ class _AppState extends ConsumerState<App> with Loggable {
     _initialRoute = initialRoute;
     if (mounted) {
       setState(() => _ready = true);
+      if (!kIsWeb) unawaited(_startHealthConnect(hc));
       WidgetsBinding.instance.addPostFrameCallback((_) {
         MedicationReminderRuntime.instance.flushPendingWidgetRoute();
       });
+    }
+  }
+
+  /// Tracks local writes before starting optional Health Connect history sync.
+  Future<void> _startHealthConnect(AppSettings settings) async {
+    final health = Health();
+    final weight = _listenForHealthWrites(
+      _weightRepo!,
+      (record) => (record.time.secondsSinceEpoch, record.weight),
+      (_, readCurrent) async {
+        bool enabled(AppSettings s) =>
+            s.weightInput && s.syncWeightMeasurements;
+        if (!await _canWriteHealth(health, [HealthDataType.WEIGHT], enabled)) {
+          return;
+        }
+        final record = await readCurrent();
+        if (record == null || !_healthWriteEnabled(enabled)) return;
+        await health.writeHealthData(
+          type: HealthDataType.WEIGHT,
+          value: record.weight.kg,
+          startTime: record.time,
+          recordingMethod: RecordingMethod.manual,
+        );
+      },
+    );
+    final pressure = _listenForHealthWrites(
+      _bpRepo!,
+      (record) => (record.time.secondsSinceEpoch, (record.sys, record.dia)),
+      (queued, readCurrent) async {
+        if (queued.sys == null || queued.dia == null) return;
+        bool enabled(AppSettings s) =>
+            s.bloodPressureEnabled && s.syncPressureMeasurements;
+        if (!await _canWriteHealth(health, [
+          HealthDataType.BLOOD_PRESSURE_SYSTOLIC,
+          HealthDataType.BLOOD_PRESSURE_DIASTOLIC,
+        ], enabled)) {
+          return;
+        }
+        final record = await readCurrent();
+        final sys = record?.sys;
+        final dia = record?.dia;
+        if (record == null ||
+            sys == null ||
+            dia == null ||
+            !_healthWriteEnabled(enabled)) {
+          return;
+        }
+        await health.writeBloodPressure(
+          systolic: sys.mmHg,
+          diastolic: dia.mmHg,
+          startTime: record.time,
+        );
+      },
+    );
+    try {
+      if (!settings.useHealthConnect || !settings.syncOnAppStart) return;
+      if (settings.bloodPressureEnabled && settings.syncPressureMeasurements) {
+        logInfo('Syncing blood pressure measurements');
+        await _syncHealthOnStartup(
+          BPSyncModel(
+            bpRepo: _bpRepo!,
+            health: health,
+            onSynchronized: pressure.synchronized,
+            hasPendingLocalWrite: pressure.hasPendingWrite,
+            canContinue: () => _healthWriteEnabled(
+              (s) =>
+                  s.syncOnAppStart &&
+                  s.bloodPressureEnabled &&
+                  s.syncPressureMeasurements,
+            ),
+          ),
+        );
+      }
+      if (!mounted) return;
+      final current = ref.read(appSettingsProvider);
+      if (current.useHealthConnect &&
+          current.syncOnAppStart &&
+          current.weightInput &&
+          current.syncWeightMeasurements) {
+        logInfo('Syncing weight measurements');
+        await _syncHealthOnStartup(
+          WeightSyncModel(
+            weightRepo: _weightRepo!,
+            health: health,
+            onSynchronized: weight.synchronized,
+            hasPendingLocalWrite: weight.hasPendingWrite,
+            canContinue: () => _healthWriteEnabled(
+              (s) =>
+                  s.syncOnAppStart && s.weightInput && s.syncWeightMeasurements,
+            ),
+          ),
+        );
+      }
+    } finally {
+      pressure.finish();
+      weight.finish();
+    }
+  }
+
+  ({
+    void Function(T) synchronized,
+    bool Function(int) hasPendingWrite,
+    void Function() finish,
+  })
+  _listenForHealthWrites<T>(
+    Repository<T> repository,
+    (int, Object) Function(T) key,
+    Future<void> Function(T, Future<T?> Function()) upload,
+  ) {
+    var starting = true;
+    final pending = <int, T>{};
+    final synchronized = <(int, Object)>{};
+    var tail = Future<void>.value();
+    void send(T record) {
+      tail = tail
+          .then((_) {
+            final queued = key(record);
+            return upload(
+              record,
+              () => currentHealthRecord(
+                repository,
+                queued.$1,
+                (current) => key(current) == queued,
+              ),
+            );
+          })
+          .catchError((Object error, StackTrace stack) {
+            Log.warning(
+              'Health Connect record upload failed',
+              error: error,
+              stackTrace: stack,
+            );
+          });
+    }
+
+    _healthSubscriptions.add(
+      repository.subscribe().listen((record) {
+        if (!mounted || record == null) return;
+        if (starting) {
+          pending[key(record).$1] = record;
+        } else {
+          send(record);
+        }
+      }),
+    );
+    return (
+      synchronized: (record) => synchronized.add(key(record)),
+      hasPendingWrite: pending.containsKey,
+      finish: () {
+        starting = false;
+        if (mounted) {
+          for (final record in pending.values) {
+            if (!synchronized.contains(key(record))) send(record);
+          }
+        }
+        pending.clear();
+        synchronized.clear();
+      },
+    );
+  }
+
+  Future<bool> _canWriteHealth(
+    Health health,
+    List<HealthDataType> types,
+    bool Function(AppSettings) enabled,
+  ) async {
+    if (!_healthWriteEnabled(enabled)) return false;
+    final granted = await health.requestPermissionsIfMissing(
+      types,
+      HealthDataAccess.WRITE,
+    );
+    if (!granted) logWarning('Health Connect write permissions not granted');
+    return granted && _healthWriteEnabled(enabled);
+  }
+
+  bool _healthWriteEnabled(bool Function(AppSettings) enabled) {
+    if (!mounted) return false;
+    final settings = ref.read(appSettingsProvider);
+    return settings.useHealthConnect && enabled(settings);
+  }
+
+  Future<void> _syncHealthOnStartup(SyncModel model) async {
+    try {
+      await model.sync();
+    } catch (error, stackTrace) {
+      Log.warning(
+        'Health Connect startup sync failed',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    } finally {
+      model.dispose();
     }
   }
 
@@ -546,30 +666,27 @@ class _AppRootState extends ConsumerState<_AppRoot>
           if (!mounted) return;
           final settings = ref.read(appSettingsProvider);
           final occurrenceId = intake?.occurrenceId;
-          if (!settings.shiftMissedDoseTimes) {
-            if (occurrenceId == null) return;
-            unawaited(
-              MedicationReminderRuntime.instance.cancelClaimedDose(
-                occurrenceId,
-              ),
-            );
-            ref.invalidate(homeMedicationOccurrencesProvider);
-            ref.invalidate(todayMedicationOccurrencesProvider);
-            ref.invalidate(medicationDayProvider);
-            return;
-          }
-          if (occurrenceId != null) {
-            unawaited(
-              MedicationReminderRuntime.instance.cancelClaimedDose(
-                occurrenceId,
-              ),
-            );
-          }
+          if (!settings.shiftMissedDoseTimes && occurrenceId == null) return;
           ref.invalidate(homeMedicationOccurrencesProvider);
           ref.invalidate(todayMedicationOccurrencesProvider);
           ref.invalidate(medicationDayProvider);
-          if (!mounted) return;
-          unawaited(_refreshMedicationRuntime(settings.medicineFeatureEnabled));
+          if (settings.shiftMissedDoseTimes) {
+            unawaited(_refreshMedicationRuntime());
+          } else if (occurrenceId != null) {
+            unawaited(
+              reconcileClaimedMedicationDoseAlarm(
+                ref.read(medicationScheduleRepositoryProvider),
+                MedicationReminderRuntime.instance,
+                occurrenceId,
+              ).catchError((Object error, StackTrace stack) {
+                Log.warning(
+                  'Medication alarm cancellation failed',
+                  error: error,
+                  stackTrace: stack,
+                );
+              }),
+            );
+          }
         });
   }
 
@@ -625,12 +742,8 @@ class _AppRootState extends ConsumerState<_AppRoot>
     }
   }
 
-  Future<void> _refreshMedicationRuntime(bool enabled) async {
+  Future<void> _refreshMedicationRuntime() async {
     try {
-      if (!enabled) {
-        await clearMedicationReminders();
-        return;
-      }
       await syncMedicationReminders(
         ref.read(medicationScheduleRepositoryProvider),
         ref.read(appSettingsProvider),
@@ -685,7 +798,7 @@ class _AppRootState extends ConsumerState<_AppRoot>
           previous.dueIndicatorDivisor != next.dueIndicatorDivisor ||
           previous.showAllReminderRings != next.showAllReminderRings;
       if (remindersChanged) {
-        unawaited(_refreshMedicationRuntime(next.medicineFeatureEnabled));
+        unawaited(_refreshMedicationRuntime());
       }
     });
     final languageKey = settings.languageKey;
@@ -699,10 +812,9 @@ class _AppRootState extends ConsumerState<_AppRoot>
       final hadLocale = _syncedReminderLocale != null;
       _syncedReminderLocale = localeTag;
       if (hadLocale) {
-        final enabled = settings.medicineFeatureEnabled;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted || context.locale.toLanguageTag() != localeTag) return;
-          unawaited(_refreshMedicationRuntime(enabled));
+          unawaited(_refreshMedicationRuntime());
         });
       }
     }

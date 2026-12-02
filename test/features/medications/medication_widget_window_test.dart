@@ -221,7 +221,7 @@ void main() {
   });
 }
 
-class _Schedules implements MedicationScheduleRepository {
+class _Schedules extends MedicationScheduleRepository {
   _Schedules({required String status, this.fail = false}) {
     final now = DateTime.now();
     doses = [

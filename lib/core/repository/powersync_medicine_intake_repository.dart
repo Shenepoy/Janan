@@ -232,9 +232,7 @@ class PowerSyncMedicineIntakeRepository extends MedicineIntakeRepository {
         );
         if (medId != null) {
           await tx.execute(
-            intake.id != null
-                ? 'DELETE FROM intakes WHERE id = ?'
-                : 'DELETE FROM intakes WHERE timestamp_unix_s = ? AND med_id = ? AND dosis_mg = ?',
+            intake.id != null ? 'DELETE FROM intakes WHERE id = ?' : 'DELETE FROM intakes WHERE timestamp_unix_s = ? AND med_id = ? AND dosis_mg = ?',
             intake.id != null
                 ? [intake.id]
                 : [intake.time.secondsSinceEpoch, medId, intake.dosis.mg],
@@ -246,6 +244,7 @@ class PowerSyncMedicineIntakeRepository extends MedicineIntakeRepository {
   }
 
   /// Publishes a committed write performed by the entry transaction coordinator.
+  @override
   void notifyExternalWrite([MedicineIntake? intake]) => _controller.add(intake);
 
   @override

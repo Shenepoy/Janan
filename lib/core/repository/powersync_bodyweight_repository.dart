@@ -15,39 +15,64 @@ class PowerSyncBodyweightRepository extends BodyweightRepository {
   final _controller = StreamController<BodyweightRecord?>.broadcast();
 
   @override
-  Future<void> add(BodyweightRecord record) async {
-    await writeHealthTransaction(_db, (tx) async {
+  Future<void> add(BodyweightRecord record) =>
+      _writeWeight(record, preserveImpedance: false);
+
+  @override
+  Future<void> mergeExternalWeight(
+    BodyweightRecord record, {
+    required BodyweightRecord? expected,
+  }) => _writeWeight(
+    record,
+    preserveImpedance: true,
+    matchesSnapshot: (row) => row?['weight_kg'] == expected?.weight.kg,
+  );
+
+  /// An older backup without an impedance column cannot erase local readings.
+  Future<void> restoreLegacyWeight(
+    BodyweightRecord record, {
+    required bool hasImpedance,
+  }) => _writeWeight(record, preserveImpedance: !hasImpedance);
+
+  Future<void> _writeWeight(
+    BodyweightRecord record, {
+    required bool preserveImpedance,
+    bool Function(Map<String, Object?>?)? matchesSnapshot,
+  }) async {
+    final changed = await writeHealthTransaction(_db, (tx) async {
       final timeSec = record.time.secondsSinceEpoch;
+      final id = preserveImpedance ? null : record.id;
       final existing = await tx.getAll(
-        record.id == null
-            ? 'SELECT id FROM weights WHERE timestamp_unix_s = ?'
-            : 'SELECT id FROM weights WHERE id = ?',
-        [record.id ?? timeSec],
+        id == null
+            ? 'SELECT id, weight_kg FROM weights WHERE timestamp_unix_s = ?'
+            : 'SELECT id, weight_kg FROM weights WHERE id = ?',
+        [id ?? timeSec],
       );
+      if (matchesSnapshot != null && !matchesSnapshot(existing.firstOrNull)) {
+        return false;
+      }
       if (existing.isEmpty) {
         await tx.execute(
           'INSERT INTO weights (id, timestamp_unix_s, weight_kg, impedance_ohm) '
           'VALUES (?, ?, ?, ?)',
-          [
-            record.id ?? _uuid.v4(),
-            timeSec,
-            record.weight.kg,
-            record.impedanceOhm,
-          ],
+          [id ?? _uuid.v4(), timeSec, record.weight.kg, record.impedanceOhm],
         );
       } else {
         await tx.execute(
-          'UPDATE weights SET weight_kg = ?, impedance_ohm = ?, timestamp_unix_s = ? WHERE id = ?',
+          'UPDATE weights SET weight_kg = ?, timestamp_unix_s = ?'
+          '${preserveImpedance ? '' : ', impedance_ohm = ?'} WHERE id = ?',
           [
             record.weight.kg,
-            record.impedanceOhm,
             timeSec,
+            if (!preserveImpedance) record.impedanceOhm,
             existing.first['id'],
           ],
         );
       }
+      return true;
     });
-    _controller.add(record);
+    // A device import must not be echoed back to the same integration.
+    if (changed) _controller.add(preserveImpedance ? null : record);
   }
 
   @override
@@ -82,7 +107,9 @@ class PowerSyncBodyweightRepository extends BodyweightRepository {
   }
 
   /// Publishes a committed write performed by the entry transaction coordinator.
-  void notifyExternalWrite() => _controller.add(null);
+  @override
+  void notifyExternalWrite([BodyweightRecord? record]) =>
+      _controller.add(record);
 
   @override
   Stream<BodyweightRecord?> subscribe() =>

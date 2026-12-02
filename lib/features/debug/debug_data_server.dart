@@ -344,11 +344,7 @@ Future<List<String>> clearTestMedicines(WidgetRef ref) async {
 Future<void> _refreshReminders(WidgetRef ref) async {
   final settings = ref.read(appSettingsProvider);
   final repository = ref.read(medicationScheduleRepositoryProvider);
-  if (!settings.medicineFeatureEnabled) {
-    await clearMedicationReminders();
-  } else {
-    await syncMedicationReminders(repository, settings);
-  }
+  await syncMedicationReminders(repository, settings);
   ref.invalidate(medicationSchedulesProvider);
   ref.invalidate(homeMedicationOccurrencesProvider);
   ref.invalidate(todayMedicationOccurrencesProvider);

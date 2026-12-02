@@ -23,17 +23,37 @@ abstract class Repository<T> {
 }
 
 /// Repository for [BloodPressureRecord]s.
-abstract class BloodPressureRepository
-    extends Repository<BloodPressureRecord> {}
+abstract class BloodPressureRepository extends Repository<BloodPressureRecord> {
+  /// Publishes a change committed by a separate transaction.
+  void notifyExternalWrite([BloodPressureRecord? record]);
+
+  /// Merges remote pressure values if the locally inspected reading is current.
+  Future<void> mergeExternalPressure(
+    BloodPressureRecord record, {
+    required BloodPressureRecord? expected,
+  });
+}
 
 /// Repository for [Note]s.
 abstract class NoteRepository extends Repository<Note> {}
 
 /// Repository for [BodyweightRecord]s.
-abstract class BodyweightRepository extends Repository<BodyweightRecord> {}
+abstract class BodyweightRepository extends Repository<BodyweightRecord> {
+  /// Publishes a change committed by a separate transaction.
+  void notifyExternalWrite([BodyweightRecord? record]);
+
+  /// Merges a remote weight if the inspected value is current, preserving impedance.
+  Future<void> mergeExternalWeight(
+    BodyweightRecord record, {
+    required BodyweightRecord? expected,
+  });
+}
 
 /// Repository for [MedicineIntake]s.
 abstract class MedicineIntakeRepository extends Repository<MedicineIntake> {
+  /// Publishes a change committed by a separate transaction.
+  void notifyExternalWrite([MedicineIntake? intake]);
+
   /// Records a planned dose and its outcome together. Persistent repositories
   /// resolve its identity from storage rather than relying on stale UI values.
   /// [takenAt] backdates an unrecorded dose; omitting it uses the current time.
@@ -70,6 +90,8 @@ abstract class MedicineIntakeRepository extends Repository<MedicineIntake> {
 
 /// Local schedules and occurrence outcomes for scheduled medicine doses.
 abstract class MedicationScheduleRepository {
+  Future<void> _reminderPublications = Future<void>.value();
+
   /// Get all saved schedules, including paused and ended schedules.
   Future<List<MedicationSchedule>> getAll();
 
@@ -99,6 +121,51 @@ abstract class MedicationScheduleRepository {
 
   /// Removes a schedule and its occurrences while preserving recorded intakes.
   Future<void> delete(String id);
+
+  /// Removes every schedule and occurrence while preserving recorded intakes.
+  Future<void> deleteAll() async {
+    for (final schedule in await getAll()) {
+      if (schedule.id case final id?) await delete(id);
+    }
+  }
+
+  /// Orders platform reminder work without holding a diary write transaction.
+  Future<T> withReminderPublication<T>(Future<T> Function() publish) {
+    final result = _reminderPublications.then((_) => publish());
+    _reminderPublications = result.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return result;
+  }
+
+  /// Reads the current plan while holding the publication lock. Persistent
+  /// repositories can override this to load schedules and doses atomically.
+  Future<T> publishCurrentReminderPlan<T>(
+    DateTime now,
+    int days,
+    Future<T> Function(List<MedicationSchedule>, List<DoseOccurrence>) publish,
+  ) => withReminderPublication(() async {
+    final schedules = await getAll();
+    if (schedules.isEmpty) return publish(schedules, []);
+    final today = DateTime(now.year, now.month, now.day);
+    final history = await getExistingOccurrences(
+      DateRange(
+        start: DateTime(now.year, now.month, now.day - 14),
+        end: today.subtract(const Duration(seconds: 1)),
+      ),
+    );
+    final doses = <String, DoseOccurrence>{
+      for (final dose in history) dose.id: dose,
+    };
+    for (var offset = 0; offset < days; offset++) {
+      final day = DateTime(now.year, now.month, now.day + offset);
+      for (final dose in await getOccurrences(day)) {
+        doses[dose.id] = dose;
+      }
+    }
+    return publish(schedules, doses.values.toList());
+  });
 }
 
 /// Repository for medicines that are taken by the user.

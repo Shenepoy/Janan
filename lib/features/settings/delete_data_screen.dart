@@ -1,17 +1,20 @@
 import 'package:blood_pressure_app/components/confirm_deletion_dialog.dart';
 import 'package:blood_pressure_app/core/database/database_providers.dart';
-import 'package:blood_pressure_app/core/database/health_write.dart';
 import 'package:blood_pressure_app/core/repository/repo_context.dart';
+import 'package:blood_pressure_app/core/repository/repository_providers.dart';
 import 'package:blood_pressure_app/core/widgets/toast.dart';
 import 'package:blood_pressure_app/domain/domain.dart';
 import 'package:blood_pressure_app/features/health_tools/health_tool_kind.dart';
 import 'package:blood_pressure_app/features/health_tools/health_tools_repository.dart';
 import 'package:blood_pressure_app/features/health_tools/health_tools_strings.dart';
 import 'package:blood_pressure_app/features/medications/medication_reminder_providers.dart';
+import 'package:blood_pressure_app/features/medications/medication_reminders_screens.dart';
 import 'package:blood_pressure_app/features/nutrition/food_library.dart';
 import 'package:blood_pressure_app/features/nutrition/nutrition_strings.dart';
+import 'package:blood_pressure_app/features/settings/app_settings.dart';
 import 'package:blood_pressure_app/features/settings/edadat_prefs.dart';
 import 'package:blood_pressure_app/features/settings/settings_subpage.dart';
+import 'package:blood_pressure_app/logging.dart';
 import 'package:blood_pressure_app/model/storage/file_settings_loader.dart';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -28,6 +31,41 @@ class DeleteDataScreen extends StatefulWidget {
 }
 
 class _DeleteDataScreenState extends State<DeleteDataScreen> {
+  /// Confirms, removes and clears the platform reminders before showing success.
+  Future<void> _deleteMedicineReminders() async {
+    if (!await showConfirmDeletionDialog(
+          context,
+          'warnDeletionUnrecoverable'.tr(),
+        ) ||
+        !mounted) {
+      return;
+    }
+    final container = ProviderScope.containerOf(context, listen: false);
+    try {
+      final repository = container.read(medicationScheduleRepositoryProvider);
+      final settings = container.read(appSettingsProvider);
+      await repository.deleteAll();
+      if (mounted) {
+        container.invalidate(medicationSchedulesProvider);
+        container.invalidate(todayMedicationOccurrencesProvider);
+        container.invalidate(medicationDayProvider);
+        container.invalidate(homeMedicationOccurrencesProvider);
+        container.invalidate(medicationWidgetOccurrencesProvider);
+      }
+      await syncMedicationReminders(repository, settings);
+      if (mounted) context.showSuccess('deletionConfirmed'.tr());
+    } catch (error, stackTrace) {
+      Log.warning(
+        'Could not finish deleting medicine reminders',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      if (mounted) {
+        context.showError('error'.tr(namedArgs: {'msg': error.toString()}));
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) => SettingsSubpage(
     title: Text('delete'.tr()),
@@ -223,29 +261,7 @@ class _DeleteDataScreenState extends State<DeleteDataScreen> {
             leading: const Icon(Icons.notifications_off_outlined),
             title: Text('deleteAllMedicationSchedules'.tr()),
             trailing: const Icon(Icons.delete_forever),
-            onTap: () async {
-              if (!await showConfirmDeletionDialog(
-                context,
-                'warnDeletionUnrecoverable'.tr(),
-              )) {
-                return;
-              }
-              if (!context.mounted) return;
-              final container = ProviderScope.containerOf(
-                context,
-                listen: false,
-              );
-              final database = container.read(healthDatabaseProvider);
-              await writeHealthTransaction(database, (tx) async {
-                await tx.execute('DELETE FROM dose_occurrences');
-                await tx.execute('DELETE FROM medication_schedules');
-              });
-              container.invalidate(medicationSchedulesProvider);
-              container.invalidate(todayMedicationOccurrencesProvider);
-              container.invalidate(medicationDayProvider);
-              if (!context.mounted) return;
-              context.showSuccess('deletionConfirmed'.tr());
-            },
+            onTap: _deleteMedicineReminders,
           ),
         ],
       ),

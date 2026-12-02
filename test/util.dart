@@ -851,6 +851,8 @@ class _MockRepo<T> extends Repository<T> {
   List<T> data = [];
   final contr = StreamController<T?>.broadcast();
 
+  void notifyExternalWrite([T? value]) => contr.add(value);
+
   @override
   Future<void> add(T value) async {
     data.add(value);
@@ -875,7 +877,13 @@ class _MockRepo<T> extends Repository<T> {
 }
 
 class MockBloodPressureRepository extends _MockRepo<BloodPressureRecord>
-    implements BloodPressureRepository {}
+    implements BloodPressureRepository {
+  @override
+  Future<void> mergeExternalPressure(
+    BloodPressureRecord record, {
+    required BloodPressureRecord? expected,
+  }) => add(record);
+}
 
 class MockMedicineIntakeRepository extends _MockRepo<MedicineIntake>
     implements MedicineIntakeRepository {}
@@ -894,7 +902,13 @@ class MockMedicineRepository extends _MockRepo<Medicine>
 class MockNoteRepository extends _MockRepo<Note> implements NoteRepository {}
 
 class MockBodyweightRepository extends _MockRepo<BodyweightRecord>
-    implements BodyweightRepository {}
+    implements BodyweightRepository {
+  @override
+  Future<void> mergeExternalWeight(
+    BodyweightRecord record, {
+    required BodyweightRecord? expected,
+  }) => add(record);
+}
 
 dynamic myMatchesGoldenFile(String key) =>
     matchesGoldenFile(join('golden', key));

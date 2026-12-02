@@ -49,13 +49,35 @@ Delete-data uses repositories / `DELETE FROM` local-only tables, not a file wipe
 
 `.db` import opens the picked file read-only with sqflite and sniffs tables: `Timestamps` is legacy `bp.db`; a `blood_pressure` table or view is the live schema. Anything else returns 0 imported rows and is never opened with PowerSync, so a random file does not get schema written onto it.
 
+SQLite restore commits all imported tables in one transaction. Older backups may
+omit optional tables. An unreadable legacy record or malformed medication
+schedule aborts the restore and rolls back earlier writes.
+An older weight table without an impedance column preserves any local impedance
+at the matching timestamp.
+
 Medication backups restore catalog medicines, reminders, dose occurrences,
-intakes, and Bluetooth exclusions. The medication graph is restored in one
-transaction, remapping catalog references when an equivalent medicine exists.
-Stable reminder IDs survive edits and repeated imports. Existing completed
-outcomes win over stale pending backups; an incoming completion promotes a
-pending dose and restores its intake link together. An active catalog medicine
-in a backup revives an equivalent soft-deleted medicine.
+intakes, and Bluetooth exclusions. Restore remaps catalog references when an
+equivalent medicine exists and revives equivalent soft-deleted medicines when
+the backup entry is active. Stable intake IDs survive edits and reminder
+deletion, so merging linked and detached copies preserves one intake. A known
+completed occurrence can reclaim its detached intake. An intake already linked
+to another occurrence stays with that occurrence. If an existing Skipped
+outcome conflicts with a restored intake, restore keeps the intake as a
+standalone diary entry. Pending and snoozed doses
+resolve their configured clock times in the destination time zone. Completed
+outcomes keep their recorded timestamps, suppress the alarm on their planned
+day, and win over stale pending backups.
+
+The app and launcher widget serialize medication alarm and widget publication
+through a separate local SQLite lock. The diary writer remains available during
+platform calls. Each rebuild reads schedules and saved outcomes together after
+acquiring the lock. Active snoozes stay in that plan across midnight, and the
+scheduler only emits clock alarms for dates covered by the plan. The lock
+contains no diary data and is excluded from backups.
+
+On Android, a device time-zone change rebuilds pending medication alarms and
+the launcher widget from the saved local schedule, even while the app is closed.
+Active snooze deadlines remain tied to the instant selected before travel.
 
 Intakes store a medicine-description snapshot, including their recorded unit.
 Completed occurrences store their dose-instruction snapshot. Catalog and

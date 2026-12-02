@@ -1,4 +1,5 @@
 import 'dart:io';
+
 import 'package:blood_pressure_app/core/repository/powersync_blood_pressure_repository.dart';
 import 'package:blood_pressure_app/core/repository/powersync_bodyweight_repository.dart';
 import 'package:blood_pressure_app/domain/domain.dart';
@@ -7,6 +8,7 @@ import 'package:blood_pressure_app/features/health_connect/weight_sync_model.dar
 import 'package:flutter_test/flutter_test.dart';
 import 'package:health/health.dart';
 import 'package:powersync/powersync.dart';
+
 import 'powersync_probe.dart';
 
 void main() {
@@ -28,6 +30,28 @@ void main() {
     );
     await Future.wait(List.generate(4, (_) => repo.add(value)));
     expect(await repo.get(DateRange.all()), hasLength(1));
+  });
+  test('a remote pressure merge preserves newer local edits', () async {
+    final repo = PowerSyncBloodPressureRepository(db);
+    final time = DateTime(2026, 10, 23);
+    final original = BloodPressureRecord(
+      time: time,
+      sys: Pressure.mmHg(120),
+      dia: Pressure.mmHg(80),
+      pul: 60,
+    );
+    await repo.add(original);
+    final snapshot = (await repo.get(DateRange.all())).single;
+    final remote = original.copyWith(sys: Pressure.mmHg(125));
+    await repo.add(snapshot.copyWith(sys: Pressure.mmHg(118)));
+    await repo.mergeExternalPressure(remote, expected: snapshot);
+    expect((await repo.get(DateRange.all())).single.sys?.mmHg, 118);
+
+    await repo.add(snapshot.copyWith(pul: 66));
+    await repo.mergeExternalPressure(remote, expected: snapshot);
+    final merged = (await repo.get(DateRange.all())).single;
+    expect(merged.sys?.mmHg, 125);
+    expect(merged.pul, 66);
   });
   test('concurrent saves keep one weight row', () async {
     final repo = PowerSyncBodyweightRepository(db);

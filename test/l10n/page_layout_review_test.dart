@@ -343,12 +343,16 @@ void main() {
   }
 }
 
-class _ReviewSchedules implements MedicationScheduleRepository {
+class _ReviewSchedules extends MedicationScheduleRepository {
   _ReviewSchedules(this.schedule, this.doses);
   final MedicationSchedule schedule;
   final List<DoseOccurrence> doses;
   @override
   Future<List<MedicationSchedule>> getAll() async => [schedule];
+
+  @override
+  Future<List<DoseOccurrence>> getExistingOccurrences(DateRange range) async =>
+      [];
   @override
   Future<List<DoseOccurrence>> getOccurrences(DateTime day) async => doses;
   @override

@@ -94,7 +94,7 @@ void main() {
   );
 }
 
-class _HistorySchedules implements MedicationScheduleRepository {
+class _HistorySchedules extends MedicationScheduleRepository {
   _HistorySchedules(DateTime at)
     : dose = DoseOccurrence(
         id: medicationDoseOccurrenceId('morning', at),

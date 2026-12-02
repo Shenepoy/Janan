@@ -163,6 +163,7 @@ class _NutritionEditorState extends State<NutritionEditor>
           widget.kind,
           values,
           id: widget.copy ? null : widget.entry?['id'] as String?,
+          copiedFrom: widget.copy ? widget.entry : null,
         );
       }
       if (mounted) Navigator.pop(context, true);

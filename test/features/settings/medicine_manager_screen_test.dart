@@ -62,7 +62,7 @@ class _EditingMedicines extends MockMedRepo {
       fail('Editing must retain the medicine identity');
 }
 
-class _EmptySchedules implements MedicationScheduleRepository {
+class _EmptySchedules extends MedicationScheduleRepository {
   @override
   Future<List<MedicationSchedule>> getAll() async => [];
 

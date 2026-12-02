@@ -3,11 +3,6 @@ import 'dart:io';
 import 'package:blood_pressure_app/core/database/db_export.dart';
 import 'package:blood_pressure_app/core/database/db_import.dart';
 import 'package:blood_pressure_app/core/database/powersync_schema.dart';
-import 'package:blood_pressure_app/core/repository/powersync_blood_pressure_repository.dart';
-import 'package:blood_pressure_app/core/repository/powersync_bodyweight_repository.dart';
-import 'package:blood_pressure_app/core/repository/powersync_medicine_intake_repository.dart';
-import 'package:blood_pressure_app/core/repository/powersync_medicine_repository.dart';
-import 'package:blood_pressure_app/core/repository/powersync_note_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:powersync/powersync.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -118,11 +113,6 @@ void main() {
             path: fromBytes ? null : path,
             bytes: fromBytes ? await File(path).readAsBytes() : null,
             targetDatabase: target,
-            bpRepo: PowerSyncBloodPressureRepository(target),
-            noteRepo: PowerSyncNoteRepository(target),
-            intakeRepo: PowerSyncMedicineIntakeRepository(target),
-            medRepo: PowerSyncMedicineRepository(target),
-            weightRepo: PowerSyncBodyweightRepository(target),
           );
       expect(await restore(), 2);
       expect(await restore(fromBytes: true), 2);

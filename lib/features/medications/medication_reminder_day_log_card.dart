@@ -51,9 +51,7 @@ class _DayLogCard extends StatelessWidget {
     final movedFrom = dueNow || movedAhead
         ? _movedFromLabel(originalTime)
         : null;
-    final minute =
-        occurrence.scheduledAt.hour * 60 + occurrence.scheduledAt.minute;
-    final timing = schedule.timingForMinute(minute);
+    final timing = schedule.timingForMinute(occurrence.plannedMinute);
     final recorded = _doseIsRecorded(occurrence);
     final detail = _logDetail(context, occurrence, now, localizations);
     if (occurrence.statusAt(now) == 'taken') {

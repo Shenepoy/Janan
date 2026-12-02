@@ -132,7 +132,7 @@ void main() {
   });
 }
 
-class _Schedules implements MedicationScheduleRepository {
+class _Schedules extends MedicationScheduleRepository {
   _Schedules() {
     final now = DateTime.now();
     dose = DoseOccurrence(

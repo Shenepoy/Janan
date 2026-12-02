@@ -4,10 +4,19 @@ import 'package:blood_pressure_app/logging.dart';
 import 'package:health/health.dart';
 
 class BPSyncModel extends SyncModel with Loggable {
-  BPSyncModel({required this.bpRepo, required this.health});
+  BPSyncModel({
+    required this.bpRepo,
+    required this.health,
+    this.onSynchronized,
+    this.hasPendingLocalWrite,
+    this.canContinue,
+  });
 
   final BloodPressureRepository bpRepo;
   final Health health;
+  final void Function(BloodPressureRecord)? onSynchronized;
+  final bool Function()? canContinue;
+  final bool Function(int timestamp)? hasPendingLocalWrite;
 
   bool _syncing = false;
   @override
@@ -25,19 +34,38 @@ class BPSyncModel extends SyncModel with Loggable {
     notifyListeners();
 
     try {
+      // Snapshot before any platform wait so edits during authorization
+      // are still visible to the repository's guarded merge.
+      final now = DateTime.now();
+      final fullHistoryStart = DateTime(0);
+      final localSnapshot = await bpRepo.get(
+        DateRange(start: fullHistoryStart, end: now),
+      );
+      if (canContinue?.call() == false) return;
       final granted = await health.requestPermissionsIfMissing([
         HealthDataType.BLOOD_PRESSURE_SYSTOLIC,
         HealthDataType.BLOOD_PRESSURE_DIASTOLIC,
       ]);
+      if (canContinue?.call() == false) return;
       if (!granted) throw StateError('Health data permission was not granted');
-      final now = DateTime.now();
       DateTime start = now.subtract(Duration(days: 30));
       if (await health.isHealthDataHistoryAuthorized() ||
           await health.requestHealthDataHistoryAuthorization()) {
-        start = DateTime(0);
+        start = fullHistoryStart;
       }
+      if (canContinue?.call() == false) return;
       _progress += 1;
       notifyListeners();
+
+      final firstSecond = start.secondsSinceEpoch;
+      final appData = {
+        for (final record in localSnapshot)
+          if (record.time.secondsSinceEpoch >= firstSecond)
+            record.time.secondsSinceEpoch: record,
+      };
+      _progress += 1;
+      notifyListeners();
+      if (canContinue?.call() == false) return;
 
       final healthConnectData = await health
           .getHealthDataFromTypes(
@@ -90,16 +118,6 @@ class BPSyncModel extends SyncModel with Loggable {
       _progress += 1;
       notifyListeners();
 
-      final appData = await bpRepo
-          .get(DateRange(start: start, end: now))
-          .then(
-            (dataList) => {
-              for (final x in dataList) x.time.secondsSinceEpoch: x,
-            },
-          );
-      _progress += 1;
-      notifyListeners();
-
       // Detect records only on device, or with new value
       final healthConnectOnlyData = [
         for (final x in healthConnectData.values)
@@ -125,22 +143,42 @@ class BPSyncModel extends SyncModel with Loggable {
       _progress += 1;
       notifyListeners();
 
-      await Future.forEach(healthConnectOnlyData, bpRepo.add);
+      for (final record in healthConnectOnlyData) {
+        if (canContinue?.call() == false) return;
+        final timestamp = record.time.secondsSinceEpoch;
+        if (hasPendingLocalWrite?.call(timestamp) == true) continue;
+        await bpRepo.mergeExternalPressure(
+          record,
+          expected: appData[timestamp],
+        );
+      }
       _progress += 1;
       notifyListeners();
 
-      await Future.forEach(appOnlyData, (record) async {
+      for (final record in appOnlyData) {
+        if (canContinue?.call() == false) return;
         if (record.sys == null || record.dia == null) {
           logInfo('Skip syncing incomplete BP record');
-          return;
+          continue;
         }
+        final current = await currentHealthRecord(
+          bpRepo,
+          record.time.secondsSinceEpoch,
+          (pressure) =>
+              pressure.id == record.id &&
+              pressure.sys == record.sys &&
+              pressure.dia == record.dia,
+        );
+        if (canContinue?.call() == false) return;
+        if (current == null) continue;
         final written = await health.writeBloodPressure(
           systolic: record.sys!.mmHg,
           diastolic: record.dia!.mmHg,
           startTime: record.time,
         );
         if (!written) throw StateError('Health data write failed');
-      });
+        onSynchronized?.call(record);
+      }
       _progress += 1;
     } finally {
       _syncing = false;

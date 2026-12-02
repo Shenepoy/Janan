@@ -2,11 +2,6 @@ import 'dart:io';
 
 import 'package:blood_pressure_app/core/database/db_export.dart';
 import 'package:blood_pressure_app/core/database/db_import.dart';
-import 'package:blood_pressure_app/core/repository/powersync_blood_pressure_repository.dart';
-import 'package:blood_pressure_app/core/repository/powersync_bodyweight_repository.dart';
-import 'package:blood_pressure_app/core/repository/powersync_medicine_intake_repository.dart';
-import 'package:blood_pressure_app/core/repository/powersync_medicine_repository.dart';
-import 'package:blood_pressure_app/core/repository/powersync_note_repository.dart';
 import 'package:blood_pressure_app/features/health_tools/health_tool_kind.dart';
 import 'package:blood_pressure_app/features/health_tools/health_tools_repository.dart';
 import 'package:blood_pressure_app/features/health_tools/nutrition_day.dart';
@@ -59,11 +54,6 @@ void main() {
       await importMeasurementDatabase(
         path: backup.path,
         targetDatabase: target,
-        bpRepo: PowerSyncBloodPressureRepository(target),
-        noteRepo: PowerSyncNoteRepository(target),
-        intakeRepo: PowerSyncMedicineIntakeRepository(target),
-        medRepo: PowerSyncMedicineRepository(target),
-        weightRepo: PowerSyncBodyweightRepository(target),
       );
     }
     final restored = HealthToolsRepository(target);

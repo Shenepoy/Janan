@@ -151,6 +151,9 @@ class _FakeIntakeRepository extends MedicineIntakeRepository {
   }
 
   @override
+  void notifyExternalWrite([MedicineIntake? intake]) {}
+
+  @override
   Future<List<MedicineIntake>> get(DateRange range) async => recent;
 
   @override

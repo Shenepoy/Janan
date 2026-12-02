@@ -116,15 +116,14 @@ class _FoodHubState extends State<FoodHub> {
   }
 
   void _add(LibraryFood food, {double quantity = 1}) {
-    final index = _basket.indexWhere((item) => item.food.id == food.id);
+    final index = _basket.indexWhere(
+      (item) => item.food.id == food.id && item.quantity + quantity <= 100,
+    );
     setState(() {
       if (index < 0) {
         _basket.add(FoodSelection(food, quantity: quantity));
       } else {
-        _basket[index].quantity = (_basket[index].quantity + quantity).clamp(
-          .25,
-          100,
-        );
+        _basket[index].quantity += quantity;
       }
     });
   }
@@ -146,10 +145,7 @@ class _FoodHubState extends State<FoodHub> {
                   'timestamp_unix_s': _time.millisecondsSinceEpoch ~/ 1000,
                 },
           onSave: (values) async {
-            final food = LibraryFood(
-              values,
-              favorite: item?.food.favorite ?? false,
-            );
+            final food = LibraryFood(values);
             setState(() {
               if (item != null) {
                 final index = _basket.indexOf(item);
@@ -302,36 +298,50 @@ class _FoodHubState extends State<FoodHub> {
     }
   }
 
-  String _details(LibraryFood food) => [
-    if (food.portion.isNotEmpty) food.portion,
-    if (food.data['calories'] != null)
-      '${number(food.data['calories'] as num)} ${t('kcal')}'
-    else
-      t('nutritionUnknown'),
-  ].join(' · ');
+  String _details(LibraryFood food, {bool showNutrients = false}) {
+    final precise = showNutrients
+        ? (NumberFormat.decimalPattern(context.locale.toString())
+            ..maximumFractionDigits = 20)
+        : null;
+    final calories = food.data['calories'] as num?;
+    return [
+      if (food.portion.isNotEmpty) food.portion,
+      if (calories == null)
+        t('nutritionUnknown')
+      else
+        '${precise?.format(calories) ?? number(calories)} ${t('kcal')}',
+      if (precise != null)
+        for (final key in nutrientFields.skip(1))
+          if (food.data[key] case final num grams)
+            '${t(key)} ${precise.format(grams)} ${t('g')}',
+    ].join(' · ');
+  }
 
-  Widget _foodRow(LibraryFood food) {
+  Widget _foodRow(LibraryFood food, {required bool showNutrients}) {
     final count = _basket
         .where((i) => i.food.id == food.id)
         .fold<double>(0, (a, i) => a + i.quantity);
+    final details = _details(food, showNutrients: showNutrients);
+    final label = showNutrients ? '${food.name}, $details' : food.name;
+    final favorite = t(food.favorite ? 'unfavorite' : 'favorite');
     return ListTile(
       contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       leading: const Icon(Symbols.grocery),
       title: Text(food.name),
-      subtitle: Text(_details(food)),
+      subtitle: Text(details),
       onTap: _saving ? null : () => _add(food),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           IconButton(
-            tooltip: t(food.favorite ? 'unfavorite' : 'favorite'),
+            tooltip: showNutrients ? '$favorite: $label' : favorite,
             onPressed: _saving ? null : () => _favorite(food),
             icon: Icon(
               food.favorite ? Icons.star_rounded : Icons.star_outline_rounded,
             ),
           ),
           IconButton(
-            tooltip: '${t('addToMeal')}: ${food.name}',
+            tooltip: '${t('addToMeal')}: $label',
             onPressed: _saving ? null : () => _add(food),
             icon: count == 0
                 ? const Icon(Icons.add_circle_outline)
@@ -347,6 +357,16 @@ class _FoodHubState extends State<FoodHub> {
 
   Widget _picker() {
     final query = _search.text.trim().toLowerCase();
+    (String, String) rowLabel(LibraryFood food) =>
+        (food.name.trim().toLowerCase(), _details(food).toLowerCase());
+    final matchingLabels = <(String, String), int>{};
+    for (final food in _foods) {
+      matchingLabels.update(
+        rowLabel(food),
+        (count) => count + 1,
+        ifAbsent: () => 1,
+      );
+    }
     final foods = _foods
         .where(
           (f) =>
@@ -442,9 +462,16 @@ class _FoodHubState extends State<FoodHub> {
                 onTap: _saving
                     ? null
                     : () {
-                        for (final item in meal.items) {
-                          _add(item.food, quantity: item.quantity);
-                        }
+                        setState(() {
+                          _basket.addAll(
+                            meal.items.map(
+                              (item) => FoodSelection(
+                                item.food,
+                                quantity: item.quantity,
+                              ),
+                            ),
+                          );
+                        });
                       },
                 trailing: PopupMenuButton<String>(
                   enabled: !_saving,
@@ -470,7 +497,13 @@ class _FoodHubState extends State<FoodHub> {
             ),
           SliverList.builder(
             itemCount: foods.length,
-            itemBuilder: (context, index) => _foodRow(foods[index]),
+            itemBuilder: (context, index) {
+              final food = foods[index];
+              return _foodRow(
+                food,
+                showNutrients: matchingLabels[rowLabel(food)]! > 1,
+              );
+            },
           ),
         ],
         if (_error != null) SliverToBoxAdapter(child: _errorView()),

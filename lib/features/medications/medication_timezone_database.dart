@@ -9,3 +9,7 @@ void initializeMedicationTimezoneDatabase() {
 /// Resolves an Android timezone identifier for scheduled reminders.
 timezone.Location medicationTimezone(String identifier) =>
     timezone.getLocation(identifier);
+
+/// Encodes an already resolved one-shot deadline without a clock overlap.
+timezone.TZDateTime medicationAlarmDateTime(DateTime instant) =>
+    timezone.TZDateTime.from(instant, timezone.UTC);

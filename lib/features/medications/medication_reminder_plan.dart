@@ -326,6 +326,28 @@ bool doseClockAlarmClaimed(DoseOccurrence? occurrence, DateTime now) {
 /// setting on extends it so a weekly miss can still slide the next dose.
 const int savedReminderHorizonDays = 7;
 const int shiftedReminderHorizonDays = 14;
+const int medicationAlarmHorizonDays = 14;
+
+/// Builds clock alarms only for dates covered by the saved outcome snapshot.
+/// [now] may be later than [planAt] if publication spans a day boundary.
+Iterable<({String id, int minute, DateTime at})> medicationClockAlarms(
+  MedicationSchedule schedule, {
+  required DateTime planAt,
+  required DateTime now,
+  required Map<String, DoseOccurrence> known,
+  required Map<String, DateTime> shiftedTargets,
+}) sync* {
+  for (var offset = 0; offset < medicationAlarmHorizonDays; offset++) {
+    final day = DateTime(planAt.year, planAt.month, planAt.day + offset);
+    for (final slot in schedule.slotsOn(day)) {
+      if (doseClockAlarmClaimed(known[slot.id], now)) continue;
+      final target = shiftedTargets[slot.id] ?? slot.at;
+      if (target.isAfter(now)) {
+        yield (id: slot.id, minute: slot.minute, at: target);
+      }
+    }
+  }
+}
 
 int reminderHorizonDays({
   required bool shiftMissedDoseTimes,
@@ -336,9 +358,9 @@ int reminderHorizonDays({
 
 /// The dose list the countdown and the alarms share.
 ///
-/// When the setting is off, [history] is ignored and [upcoming] is returned
-/// unchanged. When it is on, the whole saved history stays in front of
-/// [upcoming]. A late take has to walk the doses after it, including ones
+/// An active snooze stays in the plan past midnight. With shift enabled the
+/// plan also keeps saved history for schedules that move. A late take has to
+/// walk the doses after it, including ones
 /// that are no longer shown, so it can stop sliding once one of them passes
 /// the halfway point. Surfaces hide a dose from before today unless it is
 /// still the one to take.
@@ -350,13 +372,14 @@ List<DoseOccurrence> dosesForReminderList({
   required Duration grace,
   bool Function(DoseOccurrence dose)? movesTimes,
 }) {
-  if (grace <= Duration.zero) return upcoming;
-  bool moves(DoseOccurrence dose) =>
-      movesTimes?.call(dose) ?? shiftMissedDoseTimes;
-  if (!history.any(moves) && !upcoming.any(moves)) return upcoming;
+  bool keep(DoseOccurrence dose) =>
+      (dose.schedule.active && dose.statusAt(now) == 'snoozed') ||
+      (grace > Duration.zero &&
+          (movesTimes?.call(dose) ?? shiftMissedDoseTimes));
+  final upcomingIds = upcoming.map((dose) => dose.id).toSet();
   return [
     for (final dose in history)
-      if (moves(dose)) dose,
+      if (keep(dose) && !upcomingIds.contains(dose.id)) dose,
     ...upcoming,
   ];
 }

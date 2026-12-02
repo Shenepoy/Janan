@@ -1,15 +1,18 @@
 import 'dart:convert';
 
 import 'package:blood_pressure_app/core/database/health_write.dart';
+import 'package:blood_pressure_app/core/repository/medication_occurrence_storage.dart';
 import 'package:blood_pressure_app/core/repository/medication_snapshots.dart';
 import 'package:blood_pressure_app/core/repository/powersync_medicine_repository.dart';
 import 'package:blood_pressure_app/domain/domain.dart';
+import 'package:flutter/foundation.dart';
 import 'package:powersync/powersync.dart';
+import 'package:sqlite_async/sqlite_async.dart';
 import 'package:uuid/uuid.dart';
 
 /// PowerSync implementation of [MedicationScheduleRepository].
 class PowerSyncMedicationScheduleRepository
-    implements MedicationScheduleRepository {
+    extends MedicationScheduleRepository {
   PowerSyncMedicationScheduleRepository(this._db, this._intakes)
     : _medicines = PowerSyncMedicineRepository(_db);
 
@@ -19,8 +22,10 @@ class PowerSyncMedicationScheduleRepository
   final _uuid = const Uuid();
 
   @override
-  Future<List<MedicationSchedule>> getAll() async {
-    final rows = await _db.getAll(
+  Future<List<MedicationSchedule>> getAll() => _readSchedules(_db);
+
+  Future<List<MedicationSchedule>> _readSchedules(SqliteReadContext db) async {
+    final rows = await db.getAll(
       'SELECT s.id, s.med_id, s.dose_amount, s.dose_unit, '
       's.time_minutes_json, s.dose_timings_json, s.weekdays_mask, '
       's.start_date, s.end_date, '
@@ -30,7 +35,7 @@ class PowerSyncMedicationScheduleRepository
       'FROM medication_schedules s JOIN medicines m ON m.id = s.med_id '
       'ORDER BY s.active DESC, s.ended ASC, m.designation COLLATE NOCASE',
     );
-    return [for (final row in rows) _scheduleFromRow(row)];
+    return [for (final row in rows) medicationScheduleFromStorageRow(row)];
   }
 
   @override
@@ -122,48 +127,52 @@ class PowerSyncMedicationScheduleRepository
     final day = DateTime(date.year, date.month, date.day);
     final dayKey = _dateKey(day)!;
     final schedules = await getAll();
-    for (final schedule in schedules.where((schedule) => schedule.active)) {
-      if (schedule.id == null || !schedule.weekdays.contains(day.weekday)) {
-        continue;
-      }
-      if (schedule.startDate != null &&
-          day.isBefore(_day(schedule.startDate!))) {
-        continue;
-      }
-      if (schedule.endDate != null && day.isAfter(_day(schedule.endDate!))) {
-        continue;
-      }
-      for (final minute in schedule.timeMinutes) {
-        final localKey = '$dayKey/$minute';
-        final scheduledAt = DateTime(
-          day.year,
-          day.month,
-          day.day,
-          minute ~/ 60,
-          minute % 60,
-        );
-        final occurrenceId = medicationDoseOccurrenceId(
-          schedule.id!,
-          scheduledAt,
-        );
-        final existing = await _db.getAll(
-          'SELECT id FROM dose_occurrences WHERE id = ?',
-          [occurrenceId],
-        );
-        if (existing.isNotEmpty) continue;
+    if (schedules.isNotEmpty) {
+      final existing = await _db.getAll(
+        'SELECT id, schedule_id, local_key, scheduled_unix_s, status FROM dose_occurrences WHERE local_key LIKE ?',
+        ['$dayKey/%'],
+      );
+      final byId = {for (final row in existing) row['id'] as String: row};
+      final needsRepair = existing.any((row) {
+        final id = row['id'] as String;
+        return id !=
+            storedMedicationDoseId(
+              id,
+              row['schedule_id'] as String,
+              row['local_key'],
+            );
+      });
+      if (needsRepair ||
+          schedules.expand((schedule) => schedule.slotsOn(day)).any((slot) {
+            final row = byId[slot.id];
+            return row == null ||
+                ((row['status'] == 'pending' || row['status'] == 'snoozed') &&
+                    row['scheduled_unix_s'] != slot.at.secondsSinceEpoch);
+          })) {
         await writeHealthTransaction(_db, (tx) async {
-          await tx.execute(
-            'INSERT INTO dose_occurrences '
-            '(id, schedule_id, local_key, scheduled_unix_s, status) '
-            'VALUES (?, ?, ?, ?, ?)',
-            [
-              occurrenceId,
-              schedule.id,
-              localKey,
-              scheduledAt.millisecondsSinceEpoch ~/ 1000,
-              'pending',
-            ],
-          );
+          if (needsRepair) await repairMedicationDoseIds(tx, dayKey: dayKey);
+          final current = await _readSchedules(tx);
+          for (final schedule in current) {
+            for (final slot in schedule.slotsOn(day)) {
+              await tx.execute(
+                'INSERT INTO dose_occurrences (id, schedule_id, local_key, scheduled_unix_s, status) '
+                "SELECT ?, ?, ?, ?, 'pending' WHERE NOT EXISTS "
+                '(SELECT 1 FROM dose_occurrences WHERE id = ?)',
+                [
+                  slot.id,
+                  schedule.id,
+                  '$dayKey/${slot.minute}',
+                  slot.at.secondsSinceEpoch,
+                  slot.id,
+                ],
+              );
+              await tx.execute(
+                'UPDATE dose_occurrences SET scheduled_unix_s = ? WHERE id = ? '
+                "AND status IN ('pending', 'snoozed') AND scheduled_unix_s IS NOT ?",
+                [slot.at.secondsSinceEpoch, slot.id, slot.at.secondsSinceEpoch],
+              );
+            }
+          }
         });
       }
     }
@@ -182,16 +191,17 @@ class PowerSyncMedicationScheduleRepository
       'FROM dose_occurrences o '
       'JOIN medication_schedules s ON s.id = o.schedule_id '
       'JOIN medicines m ON m.id = s.med_id '
-      'WHERE o.scheduled_unix_s >= ? AND o.scheduled_unix_s < ? '
+      "WHERE (o.local_key LIKE ? OR (COALESCE(o.local_key, '') NOT LIKE '____-__-__/%' "
+      'AND o.scheduled_unix_s >= ? AND o.scheduled_unix_s < ?)) '
       "AND (s.active = 1 OR o.status IN ('taken', 'skipped')) "
-      'ORDER BY o.scheduled_unix_s',
-      [start, end],
+      'ORDER BY o.scheduled_unix_s, length(o.local_key), o.local_key',
+      ['$dayKey/%', start, end],
     );
     return [
       for (final row in rows)
         DoseOccurrence(
           id: row['occurrence_id'] as String,
-          schedule: _scheduleFromRow(row),
+          schedule: medicationScheduleFromStorageRow(row),
           scheduledAt: DateTime.fromMillisecondsSinceEpoch(
             (row['scheduled_unix_s'] as int) * 1000,
           ),
@@ -223,7 +233,7 @@ class PowerSyncMedicationScheduleRepository
       for (final row in rows)
         DoseOccurrence(
           id: row['occurrence_id'] as String,
-          schedule: _scheduleFromRow(row),
+          schedule: medicationScheduleFromStorageRow(row),
           scheduledAt: DateTime.fromMillisecondsSinceEpoch(
             (row['scheduled_unix_s'] as int) * 1000,
           ),
@@ -235,8 +245,18 @@ class PowerSyncMedicationScheduleRepository
   }
 
   @override
-  Future<List<DoseOccurrence>> getExistingOccurrences(DateRange range) async {
-    final rows = await _db.getAll(
+  Future<List<DoseOccurrence>> getExistingOccurrences(DateRange range) =>
+      _readExistingOccurrences(_db, 'o.scheduled_unix_s BETWEEN ? AND ?', [
+        range.startStamp,
+        range.endStamp,
+      ]);
+
+  Future<List<DoseOccurrence>> _readExistingOccurrences(
+    SqliteReadContext db,
+    String predicate,
+    List<Object?> arguments,
+  ) async {
+    final rows = await db.getAll(
       'SELECT o.id AS occurrence_id, o.instruction_snapshot_json, o.scheduled_unix_s, o.status, '
       'o.snooze_until_unix_s, o.taken_at_unix_s, '
       's.id AS schedule_id, s.med_id, s.dose_amount, s.dose_unit, '
@@ -246,15 +266,15 @@ class PowerSyncMedicationScheduleRepository
       'FROM dose_occurrences o '
       'JOIN medication_schedules s ON s.id = o.schedule_id '
       'JOIN medicines m ON m.id = s.med_id '
-      'WHERE o.scheduled_unix_s BETWEEN ? AND ? '
+      'WHERE $predicate '
       'ORDER BY o.scheduled_unix_s',
-      [range.startStamp, range.endStamp],
+      arguments,
     );
     return [
       for (final row in rows)
         DoseOccurrence(
           id: row['occurrence_id'] as String,
-          schedule: _scheduleFromRow(row),
+          schedule: medicationScheduleFromStorageRow(row),
           scheduledAt: DateTime.fromMillisecondsSinceEpoch(
             (row['scheduled_unix_s'] as int) * 1000,
           ),
@@ -266,19 +286,107 @@ class PowerSyncMedicationScheduleRepository
   }
 
   @override
-  Future<void> delete(String id) async {
-    await writeHealthTransaction(_db, (tx) async {
-      await tx.execute(
-        'UPDATE intakes SET occurrence_id = NULL WHERE occurrence_id IN '
-        '(SELECT id FROM dose_occurrences WHERE schedule_id = ?)',
-        [id],
-      );
-      await tx.execute('DELETE FROM dose_occurrences WHERE schedule_id = ?', [
-        id,
-      ]);
-      await tx.execute('DELETE FROM medication_schedules WHERE id = ?', [id]);
-    });
+  Future<T> withReminderPublication<T>(Future<T> Function() publish) async {
+    // Browsers have no platform medication alarms or launcher widget.
+    if (kIsWeb) return super.withReminderPublication(publish);
+    final lock = SqliteDatabase(
+      path: '${_db.database.openFactory.path}.reminders',
+      options: const SqliteOptions(maxReaders: 0),
+    );
+    try {
+      // The app and the launcher engine share this lock. Native work never
+      // reserves the health database writer, so other diary saves can proceed.
+      return await lock.writeTransaction((_) => publish());
+    } finally {
+      await lock.close();
+    }
   }
+
+  @override
+  Future<T> publishCurrentReminderPlan<T>(
+    DateTime now,
+    int days,
+    Future<T> Function(List<MedicationSchedule>, List<DoseOccurrence>) publish,
+  ) => withReminderPublication(() async {
+    final today = DateTime(now.year, now.month, now.day);
+    final start = DateTime(now.year, now.month, now.day - 14);
+    final end = DateTime(now.year, now.month, now.day + days);
+    for (var offset = 0; offset < days; offset++) {
+      await getOccurrences(
+        DateTime(today.year, today.month, today.day + offset),
+      );
+    }
+    final (schedules, fresh) = await _db.readTransaction((tx) async {
+      final schedules = await _readSchedules(tx);
+      if (schedules.isEmpty) return (schedules, const <DoseOccurrence>[]);
+      final rows = await _readExistingOccurrences(
+        tx,
+        "(s.active = 1 OR o.status IN ('taken', 'skipped')) "
+        'AND ((o.local_key >= ? AND o.local_key < ?) '
+        "OR (COALESCE(o.local_key, '') NOT LIKE '____-__-__/%' "
+        'AND o.scheduled_unix_s >= ? AND o.scheduled_unix_s < ?) '
+        "OR (o.status = 'snoozed' AND o.snooze_until_unix_s > ?))",
+        [
+          '${_dateKey(start)}/',
+          '${_dateKey(end)}/',
+          start.secondsSinceEpoch,
+          end.secondsSinceEpoch,
+          now.secondsSinceEpoch,
+        ],
+      );
+      return (schedules, rows);
+    });
+    final doses = {for (final dose in fresh) dose.id: dose};
+    for (var offset = 0; offset < days; offset++) {
+      final day = DateTime(today.year, today.month, today.day + offset);
+      for (final schedule in schedules) {
+        for (final slot in schedule.slotsOn(day)) {
+          // A schedule may have been added during materialization. Existing
+          // outcomes always win over synthesized open slots.
+          doses.putIfAbsent(
+            slot.id,
+            () => DoseOccurrence(
+              id: slot.id,
+              schedule: schedule,
+              scheduledAt: slot.at,
+              status: 'pending',
+            ),
+          );
+        }
+      }
+    }
+    final ordered = doses.values.toList()
+      ..sort((a, b) {
+        final order = a.scheduledAt.compareTo(b.scheduledAt);
+        return order == 0 ? a.plannedMinute.compareTo(b.plannedMinute) : order;
+      });
+    return publish(schedules, ordered);
+  });
+
+  @override
+  Future<void> delete(String id) =>
+      withReminderPublication(() => _deleteSchedules(id: id));
+
+  @override
+  Future<void> deleteAll() => withReminderPublication(_deleteSchedules);
+
+  /// Makes intakes standalone before deleting their scheduled occurrences.
+  Future<void> _deleteSchedules({String? id}) => writeHealthTransaction(_db, (
+    tx,
+  ) async {
+    final args = [?id];
+    final occurrences = id == null ? '' : ' WHERE schedule_id = ?';
+    final schedules = id == null ? '' : ' WHERE id = ?';
+    await tx.execute(
+      id == null
+          ? 'UPDATE intakes SET occurrence_id = NULL WHERE occurrence_id IS NOT NULL'
+          : 'UPDATE intakes SET occurrence_id = NULL WHERE occurrence_id IN '
+                '(SELECT id FROM dose_occurrences$occurrences)',
+      args,
+    );
+    await tx.execute('DELETE FROM dose_occurrences$occurrences', args);
+    await tx.execute('DELETE FROM medication_schedules$schedules', args);
+  });
 
   @override
   Future<void> setOccurrenceStatus(
@@ -312,86 +420,11 @@ class PowerSyncMedicationScheduleRepository
     });
   }
 
-  MedicationSchedule _scheduleFromRow(Map<String, dynamic> row) {
-    row = withInstructionSnapshot(row);
-    final medicine = Medicine(
-      id: row['med_id'] as String,
-      designation: row['designation'] as String,
-      color: row['color'] as int?,
-      dosis: (row['default_dose_mg'] as num?) == null
-          ? null
-          : Weight.mg((row['default_dose_mg'] as num).toDouble()),
-      unit: MedicationUnit.parse(row['medicine_unit']),
-    );
-    final mask = (row['weekdays_mask'] as num).toInt();
-    final timeMinutes = [
-      for (final value
-          in (jsonDecode(row['time_minutes_json'] as String) as List))
-        (value as num).toInt(),
-    ];
-    final rawDoseTimings = row['dose_timings_json'] as String?;
-    final decodedDoseTimings = rawDoseTimings == null
-        ? const <Object?>[]
-        : jsonDecode(rawDoseTimings) as List<Object?>;
-    return MedicationSchedule(
-      id: row['id'] as String? ?? row['schedule_id'] as String?,
-      medicineId: row['med_id'] as String,
-      medicine: medicine,
-      doseAmount: (row['dose_amount'] as num).toDouble(),
-      doseUnit: MedicationUnit.parse(row['dose_unit']),
-      timeMinutes: timeMinutes,
-      doseTimings: [
-        for (var index = 0; index < timeMinutes.length; index++)
-          MedicationDoseTiming.values.firstWhere(
-            (timing) =>
-                index < decodedDoseTimings.length &&
-                timing.name == decodedDoseTimings[index],
-            orElse: () => MedicationDoseTiming.anytime,
-          ),
-      ],
-      weekdays: {
-        for (var day = 1; day <= 7; day++)
-          if ((mask & (1 << (day - 1))) != 0) day,
-      },
-      startDate: _parseDate(row['start_date'] as String?),
-      endDate: _parseDate(row['end_date'] as String?),
-      state: (row['ended'] as num?)?.toInt() == 1
-          ? MedicationScheduleState.ended
-          : (row['active'] as num).toInt() == 1
-          ? MedicationScheduleState.active
-          : MedicationScheduleState.paused,
-      shiftMissedDoseTimes: _shiftOverride(row['shift_missed_doses']),
-      dueIndicatorDivisor: _dueDivisor(row['due_indicator_divisor']),
-    );
-  }
-
   static String? _dateKey(DateTime? value) => value == null
       ? null
       : '${value.year.toString().padLeft(4, '0')}-'
             '${value.month.toString().padLeft(2, '0')}-'
             '${value.day.toString().padLeft(2, '0')}';
-
-  static DateTime? _parseDate(String? value) =>
-      value == null ? null : DateTime.tryParse(value);
-
-  static int? _dueDivisor(Object? value) {
-    if (value is! num) return null;
-    final divisor = value.toInt();
-    if (divisor < 2) return null;
-    return divisor;
-  }
-
-  static bool? _shiftOverride(Object? value) {
-    if (value is! num) return null;
-    return switch (value.toInt()) {
-      1 => true,
-      0 => false,
-      _ => null,
-    };
-  }
-
-  static DateTime _day(DateTime value) =>
-      DateTime(value.year, value.month, value.day);
 
   static DateTime? _dateTime(Object? seconds) => seconds is num
       ? DateTime.fromMillisecondsSinceEpoch(seconds.toInt() * 1000)

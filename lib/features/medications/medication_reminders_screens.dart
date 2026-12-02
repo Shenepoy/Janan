@@ -13,6 +13,7 @@ import 'package:blood_pressure_app/core/widgets/toast.dart';
 import 'package:blood_pressure_app/core/widgets/visible_periodic_refresh.dart';
 import 'package:blood_pressure_app/domain/domain.dart';
 import 'package:blood_pressure_app/features/measurement_list/measurement_detail_screen.dart';
+import 'package:blood_pressure_app/features/medications/medication_dose_alarms.dart';
 import 'package:blood_pressure_app/features/medications/medication_reminder_plan.dart';
 import 'package:blood_pressure_app/features/medications/medication_reminder_providers.dart';
 import 'package:blood_pressure_app/features/medications/medication_reminder_runtime.dart';
@@ -52,33 +53,55 @@ Future<List<DoseOccurrence>> upcomingDoseOccurrences(
   DateTime? from,
   bool shiftMissedDoseTimes = false,
   int missedDoseShiftLimitMinutes = 60,
+  int minimumDays = 0,
+}) => _withCurrentReminderPlan(
+  repository,
+  from ?? DateTime.now(),
+  shiftMissedDoseTimes: shiftMissedDoseTimes,
+  missedDoseShiftLimitMinutes: missedDoseShiftLimitMinutes,
+  minimumDays: minimumDays,
+  publish: (_, doses) async => doses,
+);
+
+Future<T> _withCurrentReminderPlan<T>(
+  MedicationScheduleRepository repository,
+  DateTime now, {
+  required bool shiftMissedDoseTimes,
+  required int missedDoseShiftLimitMinutes,
+  int minimumDays = 0,
+  required Future<T> Function(List<MedicationSchedule>, List<DoseOccurrence>)
+  publish,
 }) async {
-  final now = from ?? DateTime.now();
-  final firstDay = DateTime(now.year, now.month, now.day);
   final grace = Duration(minutes: missedDoseShiftLimitMinutes);
   final schedules = await repository.getAll();
   final anyMoves =
       shiftMissedDoseTimes ||
       schedules.any((schedule) => schedule.shiftMissedDoseTimes == true);
-  final horizon = reminderHorizonDays(
-    shiftMissedDoseTimes: anyMoves,
-    grace: grace,
+  final days = math.max(
+    reminderHorizonDays(shiftMissedDoseTimes: anyMoves, grace: grace),
+    minimumDays,
   );
-  final history = horizon == savedReminderHorizonDays
-      ? const <DoseOccurrence>[]
-      : await repository.getExistingOccurrences(
-          DateRange(
-            start: DateTime(firstDay.year, firstDay.month, firstDay.day - 14),
-            end: firstDay.subtract(const Duration(milliseconds: 1)),
-          ),
-        );
+  return repository.publishCurrentReminderPlan(
+    now,
+    days,
+    (schedules, current) => publish(
+      schedules,
+      _reminderDoses(current, now, shiftMissedDoseTimes, grace),
+    ),
+  );
+}
+
+List<DoseOccurrence> _reminderDoses(
+  List<DoseOccurrence> occurrences,
+  DateTime now,
+  bool shiftMissedDoseTimes,
+  Duration grace,
+) {
+  final firstDay = DateTime(now.year, now.month, now.day);
+  final history = <DoseOccurrence>[];
   final upcoming = <DoseOccurrence>[];
-  for (var offset = 0; offset < horizon; offset++) {
-    upcoming.addAll(
-      await repository.getOccurrences(
-        DateTime(firstDay.year, firstDay.month, firstDay.day + offset),
-      ),
-    );
+  for (final dose in occurrences) {
+    (dose.plannedDay.isBefore(firstDay) ? history : upcoming).add(dose);
   }
   return dosesForReminderList(
     history: history,
@@ -91,48 +114,48 @@ Future<List<DoseOccurrence>> upcomingDoseOccurrences(
   );
 }
 
+/// Reconciles the native alarm after a committed dose action.
 Future<void> _recordDoseReminder(
   MedicationScheduleRepository repository,
   AppSettings settings,
   DoseOccurrence occurrence, {
+  required String status,
   DateTime? snoozeUntil,
-}) async {
+}) => _enqueueReminderWork(() async {
   final runtime = MedicationReminderRuntime.instance;
-  await runtime.cancelClaimedDose(occurrence.id);
   final schedules = await repository.getAll();
   final anyMoves =
       settings.shiftMissedDoseTimes ||
       schedules.any((schedule) => schedule.shiftMissedDoseTimes == true);
-  if (!anyMoves) {
-    if (snoozeUntil != null) {
-      await runtime.scheduleSnooze(occurrence, snoozeUntil);
-    }
-    await _pushReminderWidget(
-      repository,
-      await upcomingDoseOccurrences(repository),
-      settings,
-    );
+  if (anyMoves) {
+    await _applyMedicationReminders(repository, settings);
     return;
   }
-  await syncMedicationReminders(repository, settings);
-}
+  await reconcileMedicationDoseAlarm(
+    repository,
+    runtime,
+    occurrence,
+    status: status,
+    snoozeUntil: snoozeUntil,
+    notificationsEnabled:
+        settings.medicineFeatureEnabled &&
+        settings.medicationNotificationsEnabled,
+  );
+  await _pushReminderWidget(repository, settings);
+});
 
 final homeMedicationOccurrencesProvider = FutureProvider<List<DoseOccurrence>>((
   ref,
 ) async {
   final settings = ref.watch(appSettingsProvider);
+  final repository = ref.watch(medicationScheduleRepositoryProvider);
   if (!settings.medicineFeatureEnabled) {
-    await MedicationReminderRuntime.instance.updateWidget(const []);
+    await repository.withReminderPublication(
+      () => MedicationReminderRuntime.instance.updateWidget(const []),
+    );
     return const <DoseOccurrence>[];
   }
-  final repository = ref.watch(medicationScheduleRepositoryProvider);
-  final occurrences = await upcomingDoseOccurrences(
-    repository,
-    shiftMissedDoseTimes: settings.shiftMissedDoseTimes,
-    missedDoseShiftLimitMinutes: settings.missedDoseShiftLimitMinutes,
-  );
-  await _pushReminderWidget(repository, occurrences, settings);
-  return occurrences;
+  return _pushReminderWidget(repository, settings);
 });
 
 Future<void>? _reminderSyncTail;
@@ -156,77 +179,110 @@ Future<void> _enqueueReminderWork(Future<void> Function() action) {
 /// rows cannot finish after a later one and put a recorded dose's alarm back.
 Future<void> syncMedicationReminders(
   MedicationScheduleRepository repository,
-  AppSettings settings,
-) =>
-    _enqueueReminderWork(() => _applyMedicationReminders(repository, settings));
+  AppSettings settings, {
+  bool atStartup = false,
+}) async {
+  if (atStartup && !MedicationReminderRuntime.supportsNotifications) return;
+  await _enqueueReminderWork(
+    () => _applyMedicationReminders(repository, settings),
+  );
+}
+
+/// Rebuilds from persisted settings read while holding the publication lock.
+Future<void> syncMedicationRemindersInBackground(
+  MedicationScheduleRepository repository,
+  Future<AppSettings> Function() readSettings,
+) => _enqueueReminderWork(
+  () => _publishMedicationReminders(repository, readSettings),
+);
 
 /// Drops every medicine alarm and clears the home widget.
-Future<void> clearMedicationReminders() => _enqueueReminderWork(() async {
+Future<void> _clearMedicationReminders() async {
   final runtime = MedicationReminderRuntime.instance;
-  await runtime.syncSchedules(const []);
+  await runtime.syncSchedules(const [], planAt: DateTime.now());
   await runtime.updateWidget(const []);
-});
+}
 
 Future<void> _applyMedicationReminders(
   MedicationScheduleRepository repository,
   AppSettings settings,
 ) async {
-  final runtime = MedicationReminderRuntime.instance;
   if (!settings.medicineFeatureEnabled) {
-    await runtime.syncSchedules(const []);
-    await runtime.updateWidget(const []);
+    await repository.withReminderPublication(_clearMedicationReminders);
     return;
   }
-  final occurrences = await upcomingDoseOccurrences(
-    repository,
-    shiftMissedDoseTimes: settings.shiftMissedDoseTimes,
-    missedDoseShiftLimitMinutes: settings.missedDoseShiftLimitMinutes,
-  );
-  final schedules = await repository.getAll();
-  await runtime.syncSchedules(
-    schedules,
-    snoozedOccurrences: occurrences
-        .where((occurrence) => occurrence.status == 'snoozed')
-        .toList(),
-    openOccurrences: occurrences,
-    overdueReminderCount: settings.overdueReminderCount,
-    overdueReminderInterval: Duration(
-      minutes: settings.overdueReminderIntervalMinutes,
-    ),
-    notificationsEnabled: settings.medicationNotificationsEnabled,
-    shiftMissedDoseTimes: settings.shiftMissedDoseTimes,
-    missedDoseShiftLimit: Duration(
-      minutes: settings.missedDoseShiftLimitMinutes,
-    ),
-  );
-  await runtime.updateWidget(
-    occurrences,
-    showAll: settings.showAllReminderRings,
-    schedules: schedules,
-    shiftMissedDoseTimes: settings.shiftMissedDoseTimes,
-    missedDoseShiftLimit: Duration(
-      minutes: settings.missedDoseShiftLimitMinutes,
-    ),
-    dueIndicatorDivisor: settings.dueIndicatorDivisor,
+  await _publishMedicationReminders(repository, () => settings);
+}
+
+Future<void> _publishMedicationReminders(
+  MedicationScheduleRepository repository,
+  FutureOr<AppSettings> Function() readSettings,
+) async {
+  final runtime = MedicationReminderRuntime.instance;
+  await runtime.initialize();
+  final planAt = DateTime.now();
+  await repository.publishCurrentReminderPlan(
+    planAt,
+    medicationAlarmHorizonDays,
+    (schedules, occurrences) async {
+      final settings = await readSettings();
+      if (!settings.medicineFeatureEnabled) {
+        await _clearMedicationReminders();
+        return;
+      }
+      final grace = Duration(minutes: settings.missedDoseShiftLimitMinutes);
+      final current = _reminderDoses(
+        occurrences,
+        planAt,
+        settings.shiftMissedDoseTimes,
+        grace,
+      );
+      await runtime.syncSchedules(
+        schedules,
+        planAt: planAt,
+        snoozedOccurrences: current
+            .where((dose) => dose.status == 'snoozed')
+            .toList(),
+        openOccurrences: current,
+        overdueReminderCount: settings.overdueReminderCount,
+        overdueReminderInterval: Duration(
+          minutes: settings.overdueReminderIntervalMinutes,
+        ),
+        notificationsEnabled: settings.medicationNotificationsEnabled,
+        shiftMissedDoseTimes: settings.shiftMissedDoseTimes,
+        missedDoseShiftLimit: grace,
+      );
+      await _updateReminderWidget(schedules, current, settings);
+    },
   );
 }
 
-Future<void> _pushReminderWidget(
+Future<List<DoseOccurrence>> _pushReminderWidget(
   MedicationScheduleRepository repository,
+  AppSettings settings,
+) => _withCurrentReminderPlan(
+  repository,
+  DateTime.now(),
+  shiftMissedDoseTimes: settings.shiftMissedDoseTimes,
+  missedDoseShiftLimitMinutes: settings.missedDoseShiftLimitMinutes,
+  publish: (schedules, current) async {
+    await _updateReminderWidget(schedules, current, settings);
+    return current;
+  },
+);
+
+Future<void> _updateReminderWidget(
+  List<MedicationSchedule> schedules,
   List<DoseOccurrence> occurrences,
   AppSettings settings,
-) async {
-  await MedicationReminderRuntime.instance.updateWidget(
-    occurrences,
-    showAll: settings.showAllReminderRings,
-    schedules: await repository.getAll(),
-    shiftMissedDoseTimes: settings.shiftMissedDoseTimes,
-    missedDoseShiftLimit: Duration(
-      minutes: settings.missedDoseShiftLimitMinutes,
-    ),
-    dueIndicatorDivisor: settings.dueIndicatorDivisor,
-  );
-}
+) => MedicationReminderRuntime.instance.updateWidget(
+  occurrences,
+  showAll: settings.showAllReminderRings,
+  schedules: schedules,
+  shiftMissedDoseTimes: settings.shiftMissedDoseTimes,
+  missedDoseShiftLimit: Duration(minutes: settings.missedDoseShiftLimitMinutes),
+  dueIndicatorDivisor: settings.dueIndicatorDivisor,
+);
 
 Map<String, DateTime> _doseShiftTargets(
   List<DoseOccurrence> occurrences,
@@ -642,7 +698,7 @@ class _MedicationReminderCardState extends ConsumerState<MedicationReminderCard>
     );
     final today = DateTime(_now.year, _now.month, _now.day);
     final todayOccurrences = occurrenceList
-        .where((dose) => DateUtils.isSameDay(dose.scheduledAt, today))
+        .where((dose) => DateUtils.isSameDay(dose.plannedDay, today))
         .toList();
     final taken = todayOccurrences
         .where((dose) => dose.status == 'taken' || dose.status == 'skipped')
@@ -1539,6 +1595,7 @@ class _MedicationDosePanelState extends ConsumerState<_MedicationDosePanel> {
         repository,
         ref.read(appSettingsProvider),
         occurrence,
+        status: status,
         snoozeUntil: snoozeUntil,
       );
       ref.invalidate(homeMedicationOccurrencesProvider);
@@ -1568,7 +1625,7 @@ class _MedicationDosePanelState extends ConsumerState<_MedicationDosePanel> {
     final todayRecordedCount = widget.occurrences
         .where(
           (dose) =>
-              DateUtils.isSameDay(dose.scheduledAt, widget.now) &&
+              DateUtils.isSameDay(dose.plannedDay, widget.now) &&
               (dose.status == 'taken' || dose.status == 'skipped'),
         )
         .length;
@@ -2506,6 +2563,7 @@ class _TodayMedicinesScreenState extends ConsumerState<TodayMedicinesScreen> {
       repository,
       settings,
       occurrence,
+      status: status,
       snoozeUntil: status == 'snoozed' ? snoozeUntil : null,
     );
     ref.invalidate(todayMedicationOccurrencesProvider);

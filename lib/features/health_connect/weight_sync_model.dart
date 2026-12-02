@@ -3,10 +3,19 @@ import 'package:blood_pressure_app/features/health_connect/sync_model.dart';
 import 'package:health/health.dart';
 
 class WeightSyncModel extends SyncModel {
-  WeightSyncModel({required this.weightRepo, required this.health});
+  WeightSyncModel({
+    required this.weightRepo,
+    required this.health,
+    this.onSynchronized,
+    this.hasPendingLocalWrite,
+    this.canContinue,
+  });
 
   final BodyweightRepository weightRepo;
   final Health health;
+  final void Function(BodyweightRecord)? onSynchronized;
+  final bool Function()? canContinue;
+  final bool Function(int timestamp)? hasPendingLocalWrite;
 
   bool _syncing = false;
   @override
@@ -28,18 +37,37 @@ class WeightSyncModel extends SyncModel {
     notifyListeners();
 
     try {
+      // Snapshot before any platform wait so edits during authorization
+      // are still visible to the repository's guarded merge.
+      final now = DateTime.now();
+      final fullHistoryStart = DateTime(0);
+      final localSnapshot = await weightRepo.get(
+        DateRange(start: fullHistoryStart, end: now),
+      );
+      if (canContinue?.call() == false) return;
       final granted = await health.requestPermissionsIfMissing([
         HealthDataType.WEIGHT,
       ]);
+      if (canContinue?.call() == false) return;
       if (!granted) throw StateError('Health data permission was not granted');
-      final now = DateTime.now();
       DateTime start = now.subtract(Duration(days: 30));
       if (await health.isHealthDataHistoryAuthorized() ||
           await health.requestHealthDataHistoryAuthorization()) {
-        start = DateTime(0);
+        start = fullHistoryStart;
       }
+      if (canContinue?.call() == false) return;
       _progress += 1;
       notifyListeners();
+
+      final firstSecond = start.secondsSinceEpoch;
+      final appData = {
+        for (final record in localSnapshot)
+          if (record.time.secondsSinceEpoch >= firstSecond)
+            record.time.secondsSinceEpoch: record,
+      };
+      _progress += 1;
+      notifyListeners();
+      if (canContinue?.call() == false) return;
 
       final healthConnectData = await health
           .getHealthDataFromTypes(
@@ -63,20 +91,12 @@ class WeightSyncModel extends SyncModel {
       _progress += 1;
       notifyListeners();
 
-      final appData = await weightRepo
-          .get(DateRange(start: start, end: now))
-          .then(
-            (dataList) => {
-              for (final x in dataList) x.time.secondsSinceEpoch: x,
-            },
-          );
-      _progress += 1;
-      notifyListeners();
-
       // Detect records only on device, or with new value
-      final healthConnectOnlyData = [
-        for (final x in healthConnectData.values)
-          if (appData[x.time.secondsSinceEpoch]?.weight != x.weight) x,
+      final healthConnectUpdates = [
+        for (final incoming in healthConnectData.values)
+          if (appData[incoming.time.secondsSinceEpoch]?.weight !=
+              incoming.weight)
+            incoming,
       ];
       _progress += 1;
       notifyListeners();
@@ -89,11 +109,27 @@ class WeightSyncModel extends SyncModel {
       _progress += 1;
       notifyListeners();
 
-      await Future.forEach(healthConnectOnlyData, weightRepo.add);
+      for (final record in healthConnectUpdates) {
+        if (canContinue?.call() == false) return;
+        final timestamp = record.time.secondsSinceEpoch;
+        if (hasPendingLocalWrite?.call(timestamp) == true) continue;
+        await weightRepo.mergeExternalWeight(
+          record,
+          expected: appData[timestamp],
+        );
+      }
       _progress += 1;
       notifyListeners();
 
-      await Future.forEach(appOnlyData, (record) async {
+      for (final record in appOnlyData) {
+        if (canContinue?.call() == false) return;
+        final current = await currentHealthRecord(
+          weightRepo,
+          record.time.secondsSinceEpoch,
+          (weight) => weight.id == record.id && weight.weight == record.weight,
+        );
+        if (canContinue?.call() == false) return;
+        if (current == null) continue;
         final written = await health.writeHealthData(
           type: HealthDataType.WEIGHT,
           value: record.weight.kg,
@@ -101,7 +137,8 @@ class WeightSyncModel extends SyncModel {
           recordingMethod: RecordingMethod.manual,
         );
         if (!written) throw StateError('Health data write failed');
-      });
+        onSynchronized?.call(record);
+      }
       _progress += 1;
     } finally {
       _syncing = false;

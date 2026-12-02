@@ -80,8 +80,9 @@ Prepare the worker/WASM first using the normal build script. Press **Run storage
 check**. It opens uniquely named test databases, verifies close/reopen and
 portable SQLite integrity, clears its own source diary, and restores the bytes
 into a fresh target. It checks Unicode, readings, weight, medicine relationships,
-taken/skipped/snoozed doses, all six health tools, repeated import without
-duplicates, durable reopen, update and delete, then clears its synthetic rows.
+taken/skipped/snoozed doses, all eight health tools, repeated import without
+duplicates, rollback of an invalid backup, durable reopen, update and delete,
+then clears its synthetic rows.
 Never deploy this diagnostic as the customer app.
 
 ## Validation — 2026-11-07

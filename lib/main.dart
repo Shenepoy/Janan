@@ -19,6 +19,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_settings_framework/flutter_settings_framework.dart';
 import 'package:material_ui/material_ui.dart';
 
+// Include the entry point invoked by Android's medication reminder job.
+export 'package:blood_pressure_app/features/medications/medication_reminder_background.dart'
+    show runMedicationReminderRefresh;
+
 Future<void> main() => runJanan();
 
 /// Optional composition hook; the public build supplies no integrations.

@@ -1110,6 +1110,339 @@ void main() {
     },
   );
 
+  testWidgets('reusing a saved meal keeps same-name portions separate', (
+    tester,
+  ) async {
+    final library = FoodLibrary(db);
+    await tester.runAsync(
+      () => library.logMeal(
+        [
+          FoodSelection(
+            LibraryFood({'food': 'Oats', 'portion': '40 g', 'calories': 150}),
+          ),
+          FoodSelection(
+            LibraryFood({'food': 'Oats', 'portion': '80 g', 'calories': 300}),
+          ),
+        ],
+        DateTime.now(),
+        'breakfast',
+        saveAs: 'Two portions',
+      ),
+    );
+    await open(tester);
+    await tester.tap(find.byKey(const ValueKey('add-food')));
+    await waitFor(
+      tester,
+      () => find.byKey(const ValueKey('mealsTab')).evaluate().isNotEmpty,
+    );
+    await tester.tap(find.byKey(const ValueKey('mealsTab')));
+    await waitFor(
+      tester,
+      () => find.text('Two portions').evaluate().isNotEmpty,
+    );
+    await tester.tap(find.text('Two portions'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(FormBottomAction));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('450 kcal'), findsOneWidget);
+    expect(find.widgetWithText(ChoiceChip, '2×'), findsNWidgets(2));
+  });
+
+  testWidgets(
+    'saved meal replay preserves two portions above the single-row limit',
+    (tester) async {
+      final library = FoodLibrary(db);
+      await tester.runAsync(
+        () => library.logMeal(
+          [
+            FoodSelection(
+              LibraryFood({'food': 'Oats', 'portion': '1 g', 'calories': 1}),
+              quantity: 60,
+            ),
+            FoodSelection(
+              LibraryFood({'food': 'Oats', 'portion': '1 g', 'calories': 1}),
+              quantity: 60,
+            ),
+          ],
+          DateTime.now(),
+          'breakfast',
+          saveAs: 'Two identical portions',
+        ),
+      );
+      await open(tester);
+      await tester.tap(find.byKey(const ValueKey('add-food')));
+      await waitFor(
+        tester,
+        () => find.byKey(const ValueKey('mealsTab')).evaluate().isNotEmpty,
+      );
+      await tester.tap(find.byKey(const ValueKey('mealsTab')));
+      await waitFor(
+        tester,
+        () => find.text('Two identical portions').evaluate().isNotEmpty,
+      );
+      await tester.tap(find.text('Two identical portions'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(FormBottomAction));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('120 kcal'), findsOneWidget);
+    },
+  );
+
+  testWidgets('valid large saved meal can be logged again', (tester) async {
+    final library = FoodLibrary(db);
+    await tester.runAsync(
+      () => library.logMeal(
+        [
+          FoodSelection(
+            LibraryFood({'food': 'Oats', 'portion': '1 g', 'calories': 2000}),
+            quantity: 30,
+          ),
+          FoodSelection(
+            LibraryFood({'food': 'Oats', 'portion': '1 g', 'calories': 2000}),
+            quantity: 30,
+          ),
+        ],
+        DateTime.now(),
+        'breakfast',
+        saveAs: 'Two identical portions',
+      ),
+    );
+    await open(tester);
+    await tester.tap(find.byKey(const ValueKey('add-food')));
+    await waitFor(
+      tester,
+      () => find.byKey(const ValueKey('mealsTab')).evaluate().isNotEmpty,
+    );
+    await tester.tap(find.byKey(const ValueKey('mealsTab')));
+    await waitFor(
+      tester,
+      () => find.text('Two identical portions').evaluate().isNotEmpty,
+    );
+    await tester.tap(find.text('Two identical portions'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(FormBottomAction));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byType(FormBottomAction));
+    await waitFor(tester, () => find.byType(FoodHub).evaluate().isEmpty);
+    final saved = await tester.runAsync(
+      () => HealthToolsRepository(db).list(HealthToolKind.foodDiary),
+    );
+    expect(saved, hasLength(4));
+  });
+
+  testWidgets('replay retains distinct notes on identical portions', (
+    tester,
+  ) async {
+    final library = FoodLibrary(db);
+    await tester.runAsync(
+      () => library.logMeal(
+        [
+          FoodSelection(
+            LibraryFood({
+              'food': 'Oats',
+              'portion': '1 g',
+              'calories': 2000,
+              'note': 'First note',
+            }),
+            quantity: 1,
+          ),
+          FoodSelection(
+            LibraryFood({
+              'food': 'Oats',
+              'portion': '1 g',
+              'calories': 2000,
+              'note': 'Second note',
+            }),
+            quantity: 1,
+          ),
+        ],
+        DateTime.now(),
+        'breakfast',
+        saveAs: 'Two identical portions',
+      ),
+    );
+    await open(tester);
+    await tester.tap(find.byKey(const ValueKey('add-food')));
+    await waitFor(
+      tester,
+      () => find.byKey(const ValueKey('mealsTab')).evaluate().isNotEmpty,
+    );
+    await tester.tap(find.byKey(const ValueKey('mealsTab')));
+    await waitFor(
+      tester,
+      () => find.text('Two identical portions').evaluate().isNotEmpty,
+    );
+    await tester.tap(find.text('Two identical portions'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(FormBottomAction));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byType(FormBottomAction));
+    await waitFor(tester, () => find.byType(FoodHub).evaluate().isEmpty);
+    final saved = await tester.runAsync(
+      () => HealthToolsRepository(db).list(HealthToolKind.foodDiary),
+    );
+    expect(
+      saved!.map((row) => row['note']),
+      unorderedEquals([
+        'First note',
+        'First note',
+        'Second note',
+        'Second note',
+      ]),
+    );
+  });
+
+  testWidgets('Food Hub distinguishes servings with different nutrients', (
+    tester,
+  ) async {
+    final library = FoodLibrary(db);
+    await tester.runAsync(
+      () => library.logMeal(
+        [
+          for (final protein in [18, 24])
+            FoodSelection(
+              LibraryFood({
+                'food': 'Protein shake',
+                'portion': '1 scoop',
+                'calories': 120,
+                'protein': protein,
+              }),
+            ),
+        ],
+        DateTime.now(),
+        'breakfast',
+      ),
+    );
+    await open(tester);
+    await tester.tap(find.byKey(const ValueKey('add-food')));
+    await waitFor(
+      tester,
+      () => find.text('Protein shake').evaluate().length == 2,
+    );
+    for (final grams in [18, 24]) {
+      final details = '1 scoop · 120 kcal · Protein $grams g';
+      expect(find.text(details), findsOneWidget);
+      expect(
+        find.byTooltip('Add to meal: Protein shake, $details'),
+        findsOneWidget,
+      );
+      expect(
+        find.byTooltip('Add to favorites: Protein shake, $details'),
+        findsOneWidget,
+      );
+    }
+  });
+
+  testWidgets('copying a scaled row keeps its base in Recent', (tester) async {
+    final diary = HealthToolsRepository(db);
+    final library = FoodLibrary(db);
+    await tester.runAsync(
+      () => library.logMeal(
+        [
+          FoodSelection(
+            LibraryFood({'food': 'Oats', 'portion': '1 bowl', 'calories': 150}),
+            quantity: 2,
+          ),
+        ],
+        DateTime.now(),
+        'breakfast',
+      ),
+    );
+    await open(tester);
+    await waitFor(tester, () => find.text('Oats').evaluate().isNotEmpty);
+    final row = find.ancestor(
+      of: find.text('Oats'),
+      matching: find.byType(ListTile),
+    );
+    await tester.ensureVisible(row);
+    await tester.tap(
+      find.descendant(of: row, matching: find.byType(PopupMenuButton<String>)),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byWidgetPredicate(
+        (widget) => widget is PopupMenuItem<String> && widget.value == 'copy',
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(FormBottomAction));
+    await waitFor(
+      tester,
+      () => find.byType(NutritionEditor).evaluate().isEmpty,
+    );
+    final saved = await tester.runAsync(
+      () => diary.list(HealthToolKind.foodDiary),
+    );
+    expect(saved, hasLength(2));
+    final recent = await tester.runAsync(library.foods);
+    expect(recent!.map((food) => food.portion), ['1 bowl']);
+  });
+
+  testWidgets('editing a food note preserves the scaled portion link', (
+    tester,
+  ) async {
+    final diary = HealthToolsRepository(db);
+    final library = FoodLibrary(db);
+    final day = DateTime(2026, 8, 11);
+    final entry = await tester.runAsync(() async {
+      final food = LibraryFood({
+        'food': 'Oats',
+        'portion': '1 bowl',
+        'calories': 150,
+      });
+      await library.logMeal(
+        [FoodSelection(food, quantity: 2)],
+        day,
+        'breakfast',
+      );
+      return (await diary.list(HealthToolKind.foodDiary)).single;
+    });
+    usePhoneTestSurface(tester);
+    await pumpApp(
+      tester,
+      await materialApp(
+        Builder(
+          builder: (context) => TextButton(
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => NutritionEditor(
+                  repository: diary,
+                  kind: HealthToolKind.foodDiary,
+                  day: day,
+                  entry: entry,
+                ),
+              ),
+            ),
+            child: const Text('Edit fixture'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Edit fixture'));
+    await tester.pumpAndSettle();
+    final note = find.byKey(const ValueKey('nutrition-note'));
+    await tester.ensureVisible(note);
+    await tester.enterText(note, 'A new note');
+    await tester.tap(find.byType(FormBottomAction));
+    await waitFor(
+      tester,
+      () => find.text('Edit fixture').evaluate().isNotEmpty,
+    );
+
+    final updated = (await tester.runAsync(
+      () => diary.list(HealthToolKind.foodDiary),
+    ))!.single;
+    expect(updated['note'], 'A new note');
+    expect(updated[foodDiaryScaledFrom], entry![foodDiaryScaledFrom]);
+    final recent = await tester.runAsync(library.foods);
+    expect(recent!.single.portion, '1 bowl');
+  });
+
   testWidgets('food page protects unsaved input and uses the shared save bar', (
     tester,
   ) async {

@@ -15,6 +15,7 @@ const medicationInstructionColumns =
 Medicine medicineFromStorageRow(
   Map<String, dynamic> row, {
   String unitKey = 'medicine_unit',
+  bool validateBackup = false,
 }) => Medicine(
   id: row['med_id'] as String?,
   designation: row['designation'] as String,
@@ -22,8 +23,105 @@ Medicine medicineFromStorageRow(
   dosis: row['default_dose_mg'] is num
       ? Weight.mg((row['default_dose_mg'] as num).toDouble())
       : null,
-  unit: MedicationUnit.parse(row[unitKey]),
+  unit: _storedUnit(row[unitKey], validateBackup),
 );
+
+MedicationUnit _storedUnit(Object? raw, bool validateBackup) {
+  if (validateBackup &&
+      raw != null &&
+      raw != '' &&
+      !MedicationUnit.values.any((unit) => unit.name == raw)) {
+    throw const FormatException('Invalid medication dose unit');
+  }
+  return MedicationUnit.parse(raw);
+}
+
+/// Parses an instruction consistently for diary reads and backup validation.
+MedicationSchedule medicationScheduleFromStorageRow(
+  Map<String, dynamic> row, {
+  bool validateBackup = false,
+}) {
+  row = withInstructionSnapshot(row);
+  final medicine = medicineFromStorageRow(row, validateBackup: validateBackup);
+  final mask = (row['weekdays_mask'] as num).toInt();
+  final times = jsonDecode(row['time_minutes_json'] as String);
+  if (times is! List ||
+      times.any(
+        (value) =>
+            value is! num ||
+            !value.isFinite ||
+            value % 1 != 0 ||
+            value < 0 ||
+            value >= 1440,
+      )) {
+    throw const FormatException('Invalid medication schedule times');
+  }
+  final timeMinutes = times.cast<num>().map((value) => value.toInt()).toList();
+  final rawDoseTimings = row['dose_timings_json'] as String?;
+  final decodedDoseTimings = rawDoseTimings == null
+      ? const <Object?>[]
+      : jsonDecode(rawDoseTimings) as List<Object?>;
+  final doseAmount = (row['dose_amount'] as num).toDouble();
+  if (validateBackup && (!doseAmount.isFinite || doseAmount <= 0)) {
+    throw const FormatException('Invalid medication schedule dose');
+  }
+  return MedicationSchedule(
+    id: row['id'] as String? ?? row['schedule_id'] as String?,
+    medicineId: row['med_id'] as String,
+    medicine: medicine,
+    doseAmount: doseAmount,
+    doseUnit: _storedUnit(row['dose_unit'], validateBackup),
+    timeMinutes: timeMinutes,
+    doseTimings: [
+      for (var index = 0; index < timeMinutes.length; index++)
+        MedicationDoseTiming.values.firstWhere(
+          (timing) =>
+              index < decodedDoseTimings.length &&
+              timing.name == decodedDoseTimings[index],
+          orElse: () => MedicationDoseTiming.anytime,
+        ),
+    ],
+    weekdays: {
+      for (var day = 1; day <= 7; day++)
+        if ((mask & (1 << (day - 1))) != 0) day,
+    },
+    startDate: _parseDate(row['start_date'] as String?, validateBackup),
+    endDate: _parseDate(row['end_date'] as String?, validateBackup),
+    state: (row['ended'] as num?)?.toInt() == 1
+        ? MedicationScheduleState.ended
+        : (row['active'] as num).toInt() == 1
+        ? MedicationScheduleState.active
+        : MedicationScheduleState.paused,
+    shiftMissedDoseTimes: _shiftOverride(row['shift_missed_doses']),
+    dueIndicatorDivisor: _dueDivisor(row['due_indicator_divisor']),
+  );
+}
+
+DateTime? _parseDate(String? value, bool validate) {
+  if (value == null) return null;
+  final date = DateTime.tryParse(value);
+  if (validate &&
+      (date == null || date.toIso8601String().split('T').first != value)) {
+    throw const FormatException('Invalid medication schedule date');
+  }
+  return date;
+}
+
+int? _dueDivisor(Object? value) {
+  if (value is! num) return null;
+  final divisor = value.toInt();
+  if (divisor < 2) return null;
+  return divisor;
+}
+
+bool? _shiftOverride(Object? value) {
+  if (value is! num) return null;
+  return switch (value.toInt()) {
+    1 => true,
+    0 => false,
+    _ => null,
+  };
+}
 
 /// Stores the medicine description as recorded, including the dose unit.
 String encodeMedicineSnapshot(Medicine medicine) => jsonEncode({
@@ -34,12 +132,22 @@ String encodeMedicineSnapshot(Medicine medicine) => jsonEncode({
 });
 
 /// Historical descriptions keep their catalog identity for editing/removal.
-Medicine decodeMedicineSnapshot(Object? snapshot, Map<String, dynamic> row) {
-  if (snapshot is! String) return medicineFromStorageRow(row);
+Medicine decodeMedicineSnapshot(
+  Object? snapshot,
+  Map<String, dynamic> row, {
+  bool validateBackup = false,
+}) {
+  if (snapshot is! String) {
+    return medicineFromStorageRow(row, validateBackup: validateBackup);
+  }
+  final decoded = jsonDecode(snapshot);
+  if (decoded is! Map<String, dynamic>) {
+    throw const FormatException('Invalid intake medicine snapshot');
+  }
   return medicineFromStorageRow({
     ...row,
-    ...Map<String, dynamic>.from(jsonDecode(snapshot) as Map),
-  });
+    ...decoded,
+  }, validateBackup: validateBackup);
 }
 
 /// The instruction is frozen, while the schedule's current lifecycle state

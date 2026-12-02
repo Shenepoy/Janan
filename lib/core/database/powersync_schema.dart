@@ -8,6 +8,7 @@ final schema = Schema([
     Column.text('data_json'),
     Column.integer('favorite'),
     Column.integer('updated_unix_s'),
+    Column.integer('id_version'),
   ]),
   Table.localOnly('nutrition_meals', [
     Column.text('name'),

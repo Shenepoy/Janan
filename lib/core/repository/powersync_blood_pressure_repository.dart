@@ -15,27 +15,49 @@ class PowerSyncBloodPressureRepository extends BloodPressureRepository {
   final _controller = StreamController<BloodPressureRecord?>.broadcast();
 
   @override
-  Future<void> add(BloodPressureRecord record) async {
+  Future<void> add(BloodPressureRecord record) => _writePressure(record);
+
+  @override
+  Future<void> mergeExternalPressure(
+    BloodPressureRecord record, {
+    required BloodPressureRecord? expected,
+  }) => _writePressure(
+    record,
+    matchesSnapshot: (row) => expected == null
+        ? row == null
+        : row != null &&
+              row['sys_kpa'] == expected.sys?.kPa &&
+              row['dia_kpa'] == expected.dia?.kPa,
+  );
+
+  Future<void> _writePressure(
+    BloodPressureRecord record, {
+    bool Function(Map<String, Object?>?)? matchesSnapshot,
+  }) async {
     assert(
       record.sys != null || record.dia != null || record.pul != null,
       "Adding records that don't contain values(sys,dia,pul) can't be accessed "
       'and should therefore not be added to the repository.',
     );
-    await writeHealthTransaction(_db, (tx) async {
+    final changed = await writeHealthTransaction(_db, (tx) async {
       final timeSec = record.time.secondsSinceEpoch;
+      final id = matchesSnapshot == null ? record.id : null;
       final existing = await tx.getAll(
-        record.id == null
-            ? 'SELECT id FROM blood_pressure WHERE timestamp_unix_s = ?'
-            : 'SELECT id FROM blood_pressure WHERE id = ?',
-        [record.id ?? timeSec],
+        id == null
+            ? 'SELECT id, sys_kpa, dia_kpa FROM blood_pressure WHERE timestamp_unix_s = ?'
+            : 'SELECT id, sys_kpa, dia_kpa FROM blood_pressure WHERE id = ?',
+        [id ?? timeSec],
       );
+      if (matchesSnapshot != null && !matchesSnapshot(existing.firstOrNull)) {
+        return false;
+      }
       if (existing.isEmpty) {
         await tx.execute(
           'INSERT INTO blood_pressure '
           '(id, timestamp_unix_s, sys_kpa, dia_kpa, pul, arm, source) '
           'VALUES (?, ?, ?, ?, ?, ?, ?)',
           [
-            record.id ?? _uuid.v4(),
+            id ?? _uuid.v4(),
             timeSec,
             record.sys?.kPa,
             record.dia?.kPa,
@@ -43,6 +65,11 @@ class PowerSyncBloodPressureRepository extends BloodPressureRepository {
             record.arm?.name,
             record.source.name,
           ],
+        );
+      } else if (matchesSnapshot != null) {
+        await tx.execute(
+          'UPDATE blood_pressure SET sys_kpa = ?, dia_kpa = ? WHERE id = ?',
+          [record.sys?.kPa, record.dia?.kPa, existing.first['id']],
         );
       } else {
         await tx.execute(
@@ -59,8 +86,9 @@ class PowerSyncBloodPressureRepository extends BloodPressureRepository {
           ],
         );
       }
+      return true;
     });
-    _controller.add(record);
+    if (changed) _controller.add(matchesSnapshot == null ? record : null);
   }
 
   @override
@@ -102,7 +130,9 @@ class PowerSyncBloodPressureRepository extends BloodPressureRepository {
   }
 
   /// Publishes a committed write performed by the entry transaction coordinator.
-  void notifyExternalWrite() => _controller.add(null);
+  @override
+  void notifyExternalWrite([BloodPressureRecord? record]) =>
+      _controller.add(record);
 
   @override
   Stream<BloodPressureRecord?> subscribe() =>

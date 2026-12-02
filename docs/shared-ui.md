@@ -111,9 +111,13 @@ writes diary entries, reusable food snapshots, and an optional saved meal.
 in portable export and idempotent import. Favorites survive repeated logging.
 Saved meals can be deleted in the Meals tab; Settings > Delete includes an
 independent saved-food/favorites/meal reset that preserves diary entries.
-Food identity uses a normalized name; the library keeps the most recently
-stored base portion for that name. No online database or recognition service is
-configured by this change.
+Food identity uses the normalized name, portion label, and nutrient values.
+The library keeps distinct portions of the same food independently. A diary
+entry created with a multiplier records its base food ID. Recent shows that
+base while it is saved and can still reuse the diary entry after a library reset.
+The ID is the same on native and web. Restore remaps older IDs together with
+their diary links. Edits that preserve the serving keep its base link. Reopening
+a saved meal keeps each original portion and its note.
 
 Validation: 28 focused tests passed (nutrition UI, library transactions,
 backup/import/export, period selection and native sheets), plus Flutter

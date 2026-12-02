@@ -4,6 +4,32 @@ import 'package:blood_pressure_app/features/medications/medication_reminder_runt
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('an alarm rebuild keeps its original plan window across midnight', () {
+    const schedule = MedicationSchedule(
+      id: 'daily',
+      medicineId: 'med',
+      medicine: Medicine(designation: 'Fixture'),
+      doseAmount: 5,
+      doseUnit: MedicationUnit.mg,
+      timeMinutes: [480],
+      weekdays: {1, 2, 3, 4, 5, 6, 7},
+    );
+    final planAt = DateTime(2026, 12, 1, 23, 59);
+    final now = DateTime(2026, 12, 2);
+    final taken = schedule.slotsOn(DateTime(2026, 12, 15)).single;
+    // The pre-midnight snapshot cannot describe the newly exposed last day.
+    final alarms = medicationClockAlarms(
+      schedule,
+      planAt: planAt,
+      now: now,
+      known: const {},
+      shiftedTargets: const {},
+    );
+    expect(alarms.map((alarm) => alarm.id), isNot(contains(taken.id)));
+    expect(alarms.map((alarm) => alarm.at), hasLength(13));
+    expect(alarms.last.at, DateTime(2026, 12, 14, 8));
+  });
+
   final due = DateTime(2026, 10, 3, 8);
 
   test(

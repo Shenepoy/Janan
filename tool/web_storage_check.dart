@@ -3,12 +3,9 @@ import 'package:blood_pressure_app/core/database/backup_reader.dart';
 import 'package:blood_pressure_app/core/database/db_export.dart';
 import 'package:blood_pressure_app/core/database/db_import.dart';
 import 'package:blood_pressure_app/core/database/health_database.dart';
-import 'package:blood_pressure_app/core/repository/powersync_blood_pressure_repository.dart';
-import 'package:blood_pressure_app/core/repository/powersync_bodyweight_repository.dart';
 import 'package:blood_pressure_app/core/repository/powersync_medication_schedule_repository.dart';
 import 'package:blood_pressure_app/core/repository/powersync_medicine_intake_repository.dart';
 import 'package:blood_pressure_app/core/repository/powersync_medicine_repository.dart';
-import 'package:blood_pressure_app/core/repository/powersync_note_repository.dart';
 import 'package:blood_pressure_app/domain/domain.dart';
 import 'package:blood_pressure_app/features/health_tools/health_tool_kind.dart';
 import 'package:blood_pressure_app/features/health_tools/health_tools_repository.dart';
@@ -60,9 +57,10 @@ class _StorageCheckState extends State<StorageCheck> {
       final reader = await openBackupReader(bytes: bytes);
       try {
         require(
-          (await reader.rawQuery(
-                'PRAGMA integrity_check',
-              )).single.values.single ==
+          (await reader.rawQuery('PRAGMA integrity_check'))
+                  .single
+                  .values
+                  .single ==
               'ok',
           'Backup integrity',
         );
@@ -85,18 +83,31 @@ class _StorageCheckState extends State<StorageCheck> {
         'Source reset',
       );
       target = await HealthDatabase.open(directory: '$scope-target');
-      Future<int> restore() => importMeasurementDatabase(
-        bytes: bytes,
-        targetDatabase: target!,
-        bpRepo: PowerSyncBloodPressureRepository(target),
-        noteRepo: PowerSyncNoteRepository(target),
-        intakeRepo: PowerSyncMedicineIntakeRepository(target),
-        medRepo: PowerSyncMedicineRepository(target),
-        weightRepo: PowerSyncBodyweightRepository(target),
-      );
+      Future<int> restore() =>
+          importMeasurementDatabase(bytes: bytes, targetDatabase: target!);
       require(await restore() > 0, 'Import count');
       await verifyRecoveryDiary(target);
       await restore();
+      await verifyRecoveryDiary(target);
+
+      final rejectedBackup = await exportHealthRows({
+        'notes': [
+          {'id': 'synthetic', 'timestamp_unix_s': 123, 'note': 'Do not commit'},
+        ],
+        'water_diary': [
+          {'id': 'invalid', 'timestamp_unix_s': 123, 'water_ml': 0.0},
+        ],
+      });
+      var rejected = false;
+      try {
+        await importMeasurementDatabase(
+          bytes: rejectedBackup,
+          targetDatabase: target,
+        );
+      } on ArgumentError {
+        rejected = true;
+      }
+      require(rejected, 'Invalid backup rejected');
       await verifyRecoveryDiary(target);
       await target.close();
       target = null;
@@ -117,8 +128,7 @@ class _StorageCheckState extends State<StorageCheck> {
       );
       await target.execute("DELETE FROM notes WHERE id='synthetic'");
       require((await target.getAll('SELECT * FROM notes')).isEmpty, 'Delete');
-      result =
-          'PASS: source reset, portable SQLite recovery, Unicode, readings, weight, medicine links, taken/skipped/snoozed doses, all six health tools, repeated import without duplicates, durable reopen, update and delete.';
+      result = 'PASS: source reset, portable SQLite recovery, Unicode, readings, weight, medicine links, taken/skipped/snoozed doses, all diary tools, repeated import without duplicates, atomic rollback, durable reopen, update and delete.';
     } catch (error) {
       result = 'FAIL: $error';
     } finally {
@@ -187,6 +197,12 @@ Future<void> seedRecoveryDiary(PowerSyncDatabase db) async {
   );
   final tools = HealthToolsRepository(db);
   final fixtures = <HealthToolKind, Map<String, Object?>>{
+    HealthToolKind.foodDiary: {
+      'food': 'Synthetic food',
+      'meal': 'breakfast',
+      'calories': 120,
+    },
+    HealthToolKind.waterDiary: {'water_ml': 250},
     HealthToolKind.diaryContext: {
       'symptom': 'Synthetic تحقق',
       'reading_id': 'reading',
@@ -264,23 +280,20 @@ Future<void> verifyRecoveryDiary(PowerSyncDatabase db) async {
     );
   }
   require(
-    (await db.getAll(
-          'SELECT med_id FROM refill_adjustments',
-        )).single['med_id'] ==
+    (await db.getAll('SELECT med_id FROM refill_adjustments'))
+            .single['med_id'] ==
         medicine['id'],
     'Refill medicine link',
   );
   require(
-    (await db.getAll(
-          'SELECT medicine_ids_json FROM emergency_cards',
-        )).single['medicine_ids_json'] ==
+    (await db.getAll('SELECT medicine_ids_json FROM emergency_cards'))
+            .single['medicine_ids_json'] ==
         '["${medicine['id']}"]',
     'Emergency medicine link',
   );
   require(
-    (await db.getAll(
-          'SELECT reading_id FROM diary_context',
-        )).single['reading_id'] ==
+    (await db.getAll('SELECT reading_id FROM diary_context'))
+            .single['reading_id'] ==
         'reading',
     'Context reading link',
   );

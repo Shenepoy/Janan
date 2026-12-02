@@ -3,22 +3,35 @@ import 'dart:convert';
 
 import 'package:blood_pressure_app/core/platform/app_platform.dart';
 import 'package:blood_pressure_app/domain/domain.dart';
+import 'package:blood_pressure_app/features/medications/medication_dose_alarms.dart';
 import 'package:blood_pressure_app/features/medications/medication_reminder_plan.dart';
 import 'package:blood_pressure_app/features/medications/medication_timezone_database.dart';
 import 'package:blood_pressure_app/features/medications/medicine_name.dart';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
-import 'package:flutter_timezone/flutter_timezone.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:receive_intent/receive_intent.dart' as receive_intent;
 import 'package:timezone/timezone.dart' as timezone;
 
 final medicationNavigatorKey = GlobalKey<NavigatorState>();
 
+/// Supplies the app locale for a rebuild from a headless Flutter engine.
+Future<void> withMedicationReminderTranslations(
+  Map<String, dynamic> translations,
+  Future<void> Function() publish,
+) => runZoned(
+  publish,
+  zoneValues: {#medicationReminderTranslations: translations},
+);
+
 String _reminderText(String key, String fallback) {
-  final translated = key.tr();
-  return translated == key ? fallback : translated;
+  final translations =
+      Zone.current[#medicationReminderTranslations] as Map<String, dynamic>?;
+  final translated = translations == null ? key.tr() : translations[key];
+  return translated is String && translated.isNotEmpty && translated != key
+      ? translated
+      : fallback;
 }
 
 @visibleForTesting
@@ -57,8 +70,10 @@ String formatMedicationDoseReminderBody(
     MedicationDoseTiming.beforeSleep =>
       ' · ${_reminderText('reminderTimingBeforeSleep', 'Before sleep')}',
   };
+  final unit = schedule.doseUnit;
   return '${schedule.medicine.designation} · '
-      '${formatMedicationDose(schedule.doseAmount, schedule.doseUnit)}$timing';
+      '${formatDoseAmount(schedule.doseAmount)} '
+      '${_reminderText(unit.labelKey, unit.symbol)}$timing';
 }
 
 @visibleForTesting
@@ -266,10 +281,12 @@ Future<void> cancelMedicineNotifications(
 }
 
 /// Local notification and Android widget bridge for medication schedules.
-class MedicationReminderRuntime {
+class MedicationReminderRuntime implements MedicationDoseAlarms {
   MedicationReminderRuntime._();
 
   static final instance = MedicationReminderRuntime._();
+  static bool get supportsNotifications =>
+      AppPlatform.isAndroid || AppPlatform.isIOS;
   static const _widgetChannel = MethodChannel(
     'com.shenepoy.janan/medication_widget',
   );
@@ -283,9 +300,9 @@ class MedicationReminderRuntime {
   VoidCallback? openNutrition;
   StreamSubscription<receive_intent.Intent?>? _widgetIntentSubscription;
 
-  Future<void> initialize() async {
-    if (_initialized || (!AppPlatform.isAndroid && !AppPlatform.isIOS)) return;
-    if (AppPlatform.isAndroid) {
+  Future<void> initialize({bool listenForWidgetIntents = true}) async {
+    if (_initialized || !supportsNotifications) return;
+    if (AppPlatform.isAndroid && listenForWidgetIntents) {
       _widgetIntentSubscription ??= receive_intent
           .ReceiveIntent
           .receivedIntentStream
@@ -299,9 +316,6 @@ class MedicationReminderRuntime {
             }
           });
     }
-    initializeMedicationTimezoneDatabase();
-    final localTimezone = await FlutterTimezone.getLocalTimezone();
-    timezone.setLocalLocation(medicationTimezone(localTimezone.identifier));
     await _notifications.initialize(
       settings: const InitializationSettings(
         android: AndroidInitializationSettings('@mipmap/ic_launcher'),
@@ -443,6 +457,7 @@ class MedicationReminderRuntime {
   /// new is scheduled.
   Future<void> syncSchedules(
     List<MedicationSchedule> schedules, {
+    required DateTime planAt,
     List<DoseOccurrence> snoozedOccurrences = const [],
     List<DoseOccurrence> openOccurrences = const [],
     int overdueReminderCount = 3,
@@ -463,7 +478,6 @@ class MedicationReminderRuntime {
         ? await android?.canScheduleExactNotifications() ?? false
         : true;
     final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
     final followUpFrom = <String, DateTime>{};
     final doseTargets = shiftedDoseTargets(
       openOccurrences,
@@ -477,62 +491,36 @@ class MedicationReminderRuntime {
     final known = <String, DoseOccurrence>{
       for (final occurrence in openOccurrences) occurrence.id: occurrence,
     };
-    for (final schedule in schedules.where((item) => item.active)) {
-      for (var offset = 0; offset < 14; offset++) {
-        final day = DateTime(today.year, today.month, today.day + offset);
-        if (!schedule.weekdays.contains(day.weekday)) continue;
-        if (schedule.startDate != null &&
-            _dateOnly(day).isBefore(_dateOnly(schedule.startDate!))) {
-          continue;
-        }
-        if (schedule.endDate != null &&
-            _dateOnly(day).isAfter(_dateOnly(schedule.endDate!))) {
-          continue;
-        }
-        for (final minute in schedule.timeMinutes) {
-          if (schedule.id == null) continue;
-          final localTime = DateTime(
-            day.year,
-            day.month,
-            day.day,
-            minute ~/ 60,
-            minute % 60,
-          );
-          final occurrenceId = medicationDoseOccurrenceId(
-            schedule.id!,
-            localTime,
-          );
-          if (doseClockAlarmClaimed(known[occurrenceId], now)) continue;
-          final target = doseTargets[occurrenceId] ?? localTime;
-          if (!target.isAfter(now)) continue;
-          final scheduled = timezone.TZDateTime(
-            timezone.local,
-            target.year,
-            target.month,
-            target.day,
-            target.hour,
-            target.minute,
-            target.second,
-          );
-          await _scheduleReminder(
-            id: _notificationId(_doseNotificationKey(schedule.id!, localTime)),
-            schedule: schedule,
-            minute: minute,
-            when: scheduled,
-            exact: exact,
-            payload: schedule.id,
-          );
-          await _scheduleOverdueFollowUps(
-            schedule: schedule,
-            scheduledAt: target,
-            keyAt: localTime,
-            bodyMinute: minute,
-            now: now,
-            count: overdueReminderCount,
-            interval: overdueReminderInterval,
-            exact: exact,
-          );
-        }
+    for (final schedule in schedules) {
+      for (final slot in medicationClockAlarms(
+        schedule,
+        planAt: planAt,
+        now: now,
+        known: known,
+        shiftedTargets: doseTargets,
+      )) {
+        final occurrenceId = slot.id;
+        final minute = slot.minute;
+        final target = slot.at;
+        final scheduled = medicationAlarmDateTime(target);
+        await _scheduleReminder(
+          id: medicationDoseNotificationId(occurrenceId)!,
+          schedule: schedule,
+          minute: minute,
+          when: scheduled,
+          exact: exact,
+          payload: schedule.id,
+        );
+        await _scheduleOverdueFollowUps(
+          schedule: schedule,
+          scheduledAt: target,
+          occurrenceId: occurrenceId,
+          bodyMinute: minute,
+          now: now,
+          count: overdueReminderCount,
+          interval: overdueReminderInterval,
+          exact: exact,
+        );
       }
     }
     for (final occurrence in openOccurrences) {
@@ -541,8 +529,11 @@ class MedicationReminderRuntime {
       final movedTo = doseTargets[occurrence.id];
       if (scheduleId == null || occurrence.scheduledAt.isAfter(now)) continue;
       if (status != 'pending' && status != 'unrecorded') continue;
-      final originalMinute =
-          occurrence.scheduledAt.hour * 60 + occurrence.scheduledAt.minute;
+      final originalMinute = occurrence.plannedMinute;
+      final occurrenceId =
+          parseMedicationDoseOccurrenceId(occurrence.id) == null
+          ? medicationDoseOccurrenceId(scheduleId, occurrence.scheduledAt)
+          : occurrence.id;
       if (movedTo != null && movedTo.isAfter(now)) {
         if (!earlierDoseAlarmMovedAhead(
           scheduledAt: occurrence.scheduledAt,
@@ -552,27 +543,17 @@ class MedicationReminderRuntime {
           continue;
         }
         await _scheduleReminder(
-          id: _notificationId(
-            _doseNotificationKey(scheduleId, occurrence.scheduledAt),
-          ),
+          id: medicationDoseNotificationId(occurrenceId)!,
           schedule: occurrence.schedule,
           minute: originalMinute,
-          when: timezone.TZDateTime(
-            timezone.local,
-            movedTo.year,
-            movedTo.month,
-            movedTo.day,
-            movedTo.hour,
-            movedTo.minute,
-            movedTo.second,
-          ),
+          when: medicationAlarmDateTime(movedTo),
           exact: exact,
           payload: scheduleId,
         );
         await _scheduleOverdueFollowUps(
           schedule: occurrence.schedule,
           scheduledAt: movedTo,
-          keyAt: occurrence.scheduledAt,
+          occurrenceId: occurrenceId,
           bodyMinute: originalMinute,
           now: now,
           count: overdueReminderCount,
@@ -585,7 +566,7 @@ class MedicationReminderRuntime {
         schedule: occurrence.schedule,
         scheduledAt:
             followUpFrom[occurrence.id] ?? movedTo ?? occurrence.scheduledAt,
-        keyAt: occurrence.scheduledAt,
+        occurrenceId: occurrenceId,
         bodyMinute: originalMinute,
         now: now,
         count: overdueReminderCount,
@@ -605,9 +586,9 @@ class MedicationReminderRuntime {
         title: medicationReminderNotificationTitle(),
         body: formatMedicationDoseReminderBody(
           occurrence.schedule,
-          occurrence.scheduledAt.hour * 60 + occurrence.scheduledAt.minute,
+          occurrence.plannedMinute,
         ),
-        scheduledDate: timezone.TZDateTime.from(snoozeUntil, timezone.local),
+        scheduledDate: medicationAlarmDateTime(snoozeUntil),
         notificationDetails: _medicationNotificationDetails(),
         androidScheduleMode: exact
             ? AndroidScheduleMode.exactAllowWhileIdle
@@ -618,6 +599,7 @@ class MedicationReminderRuntime {
   }
 
   /// Schedules the follow-up alert for a snoozed dose.
+  @override
   Future<void> scheduleSnooze(
     DoseOccurrence occurrence,
     DateTime until, {
@@ -641,9 +623,9 @@ class MedicationReminderRuntime {
       title: medicationReminderNotificationTitle(),
       body: formatMedicationDoseReminderBody(
         occurrence.schedule,
-        occurrence.scheduledAt.hour * 60 + occurrence.scheduledAt.minute,
+        occurrence.plannedMinute,
       ),
-      scheduledDate: timezone.TZDateTime.from(until, timezone.local),
+      scheduledDate: medicationAlarmDateTime(until),
       notificationDetails: _medicationNotificationDetails(),
       androidScheduleMode: exact
           ? AndroidScheduleMode.exactAllowWhileIdle
@@ -660,21 +642,16 @@ class MedicationReminderRuntime {
   }
 
   /// Drops the on-time alert and overdue follow-ups for a recorded dose.
+  @override
   Future<void> cancelClaimedDose(String occurrenceId) async {
     await initialize();
     if (!_initialized) return;
-    final parsed = _parsedOccurrenceId(occurrenceId);
-    if (parsed == null) return;
-    await _notifications.cancel(
-      id: _notificationId(
-        _doseNotificationKey(parsed.scheduleId, parsed.scheduledAt),
-      ),
-    );
+    final id = medicationDoseNotificationId(occurrenceId);
+    if (id == null) return;
+    await _notifications.cancel(id: id);
     for (var index = 1; index <= 6; index++) {
       await _notifications.cancel(
-        id: _notificationId(
-          _overdueNotificationKey(parsed.scheduleId, parsed.scheduledAt, index),
-        ),
+        id: medicationDoseNotificationId(occurrenceId, overdueIndex: index)!,
       );
     }
     await cancelSnooze(occurrenceId);
@@ -752,7 +729,7 @@ class MedicationReminderRuntime {
   Future<void> _scheduleOverdueFollowUps({
     required MedicationSchedule schedule,
     required DateTime scheduledAt,
-    required DateTime keyAt,
+    required String occurrenceId,
     required int bodyMinute,
     required DateTime now,
     required int count,
@@ -771,10 +748,10 @@ class MedicationReminderRuntime {
           when.difference(scheduledAt).inMinutes ~/
           (interval.inMinutes == 0 ? 1 : interval.inMinutes);
       await _scheduleReminder(
-        id: _notificationId(_overdueNotificationKey(scheduleId, keyAt, index)),
+        id: medicationDoseNotificationId(occurrenceId, overdueIndex: index)!,
         schedule: schedule,
         minute: bodyMinute,
-        when: timezone.TZDateTime.from(when, timezone.local),
+        when: medicationAlarmDateTime(when),
         exact: exact,
         payload: scheduleId,
       );
@@ -813,47 +790,26 @@ class MedicationReminderRuntime {
     );
   }
 
-  static String _doseNotificationKey(String scheduleId, DateTime scheduledAt) =>
-      '$scheduleId:${scheduledAt.year}-${scheduledAt.month}-${scheduledAt.day}:${scheduledAt.hour * 60 + scheduledAt.minute}';
-
-  static String _overdueNotificationKey(
-    String scheduleId,
-    DateTime scheduledAt,
-    int index,
-  ) => '${_doseNotificationKey(scheduleId, scheduledAt)}:overdue:$index';
-
-  static ({String scheduleId, DateTime scheduledAt})? _parsedOccurrenceId(
-    String occurrenceId,
-  ) {
-    final parts = occurrenceId.split('.');
-    if (parts.length < 3) return null;
-    final minute = int.tryParse(parts.last);
-    final day = DateTime.tryParse(parts[parts.length - 2]);
-    if (minute == null || day == null) return null;
-    final scheduleId = parts.sublist(0, parts.length - 2).join('.');
-    return (
-      scheduleId: scheduleId,
-      scheduledAt: DateTime(
-        day.year,
-        day.month,
-        day.day,
-        minute ~/ 60,
-        minute % 60,
-      ),
-    );
-  }
-
-  static int _notificationId(String key) {
-    var hash = 0x811c9dc5;
-    for (final unit in key.codeUnits) {
-      hash = ((hash ^ unit) * 0x01000193) & 0x7fffffff;
-    }
-    return hash == 0 ? 1 : hash;
-  }
-
   static int _snoozeNotificationId(String occurrenceId) =>
       _notificationId('snooze:$occurrenceId');
+}
 
-  static DateTime _dateOnly(DateTime value) =>
-      DateTime(value.year, value.month, value.day);
+/// Android uses this ID both when scheduling and cancelling the same dose.
+int? medicationDoseNotificationId(String occurrenceId, {int? overdueIndex}) {
+  final slot = parseMedicationDoseOccurrenceId(occurrenceId);
+  if (slot == null) return null;
+  final day = slot.day;
+  final key =
+      '${slot.scheduleId}:${day.year}-${day.month}-${day.day}:${slot.minute}';
+  return _notificationId(
+    overdueIndex == null ? key : '$key:overdue:$overdueIndex',
+  );
+}
+
+int _notificationId(String key) {
+  var hash = 0x811c9dc5;
+  for (final unit in key.codeUnits) {
+    hash = ((hash ^ unit) * 0x01000193) & 0x7fffffff;
+  }
+  return hash == 0 ? 1 : hash;
 }

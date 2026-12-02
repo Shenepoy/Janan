@@ -4,6 +4,7 @@ import 'package:blood_pressure_app/core/database/health_write.dart';
 import 'package:blood_pressure_app/features/health_tools/health_tool_kind.dart';
 import 'package:blood_pressure_app/features/health_tools/medicine_supply.dart';
 import 'package:powersync/powersync.dart';
+import 'package:sqlite_async/sqlite_async.dart';
 import 'package:uuid/uuid.dart';
 
 /// All tools use the same local transaction and full-database backup lifecycle.
@@ -24,26 +25,52 @@ class HealthToolsRepository {
     HealthToolKind kind,
     Map<String, Object?> values, {
     String? id,
+    Map<String, Object?>? copiedFrom,
+    SqliteWriteContext? transaction,
   }) async {
     validate(kind, values);
     final identity = id ?? const Uuid().v4();
-    await writeHealthTransaction(database, (tx) async {
-      final columns = ['timestamp_unix_s', ...kind.fields.map((f) => f.name)];
+    await writeHealthTransaction(transaction ?? database, (tx) async {
+      final columns = kind.storageFields.toList();
+      final row = {...values};
+      if (kind == HealthToolKind.foodDiary &&
+          !values.containsKey(foodDiaryScaledFrom)) {
+        final previous = id == null
+            ? copiedFrom
+            : await tx.getOptional('SELECT * FROM food_diary WHERE id = ?', [
+                id,
+              ]);
+        if (previous != null &&
+            foodPortionFields.every(
+              (field) =>
+                  _portionValue(previous[field]) ==
+                  _portionValue(values[field]),
+            )) {
+          row[foodDiaryScaledFrom] = previous[foodDiaryScaledFrom];
+        }
+      }
       await tx.execute(
         'INSERT OR REPLACE INTO ${kind.table}(id,${columns.join(',')}) VALUES(${List.filled(columns.length + 1, '?').join(',')})',
-        [identity, ...columns.map((key) => values[key])],
+        [identity, ...columns.map((key) => row[key])],
       );
     });
     return identity;
   }
 
+  Object? _portionValue(Object? value) =>
+      value is String ? value.trim().toLowerCase() : value;
+
   void validate(HealthToolKind kind, Map<String, Object?> values) {
-    final allowed = {'timestamp_unix_s', ...kind.fields.map((f) => f.name)};
+    final allowed = kind.storageFields.toSet();
     if (values.keys.any((key) => !allowed.contains(key))) {
       throw ArgumentError('Unknown field');
     }
     if (values['timestamp_unix_s'] is! int) {
       throw ArgumentError('Date required');
+    }
+    final baseFood = values[foodDiaryScaledFrom];
+    if (baseFood != null && (baseFood is! String || baseFood.length != 36)) {
+      throw ArgumentError(foodDiaryScaledFrom);
     }
     for (final field in kind.fields) {
       final value = values[field.name];
@@ -95,15 +122,14 @@ class HealthToolsRepository {
       });
 
   /// One watched query covers ledger, logs, schedules and completed occurrences.
-  Stream<List<Map<String, Object?>>> watchSupply(
-    String medicineId,
-  ) => database.watch(
-    "SELECT 'adjustment' kind,json_object('quantity',quantity,'unit',unit,'timestamp_unix_s',timestamp_unix_s) data FROM refill_adjustments WHERE med_id=? "
-    "UNION ALL SELECT 'intake',json_object('dosis_mg',dosis_mg,'medicine_snapshot_json',medicine_snapshot_json,'timestamp_unix_s',timestamp_unix_s) FROM intakes WHERE med_id=? "
-    "UNION ALL SELECT 'schedule',json_object('id',id,'active',active,'ended',ended,'dose_amount',dose_amount,'dose_unit',dose_unit,'time_minutes_json',time_minutes_json,'weekdays_mask',weekdays_mask,'start_date',start_date,'end_date',end_date) FROM medication_schedules WHERE med_id=? "
-    "UNION ALL SELECT 'occurrence',json_object('id',o.id,'status',o.status) FROM dose_occurrences o JOIN medication_schedules s ON s.id=o.schedule_id WHERE s.med_id=?",
-    parameters: [medicineId, medicineId, medicineId, medicineId],
-  );
+  Stream<List<Map<String, Object?>>> watchSupply(String medicineId) =>
+      database.watch(
+        "SELECT 'adjustment' kind,json_object('quantity',quantity,'unit',unit,'timestamp_unix_s',timestamp_unix_s) data FROM refill_adjustments WHERE med_id=? "
+        "UNION ALL SELECT 'intake',json_object('dosis_mg',dosis_mg,'medicine_snapshot_json',medicine_snapshot_json,'timestamp_unix_s',timestamp_unix_s) FROM intakes WHERE med_id=? "
+        "UNION ALL SELECT 'schedule',json_object('id',id,'active',active,'ended',ended,'dose_amount',dose_amount,'dose_unit',dose_unit,'time_minutes_json',time_minutes_json,'weekdays_mask',weekdays_mask,'start_date',start_date,'end_date',end_date) FROM medication_schedules WHERE med_id=? "
+        "UNION ALL SELECT 'occurrence',json_object('id',o.id,'status',o.status) FROM dose_occurrences o JOIN medication_schedules s ON s.id=o.schedule_id WHERE s.med_id=?",
+        parameters: [medicineId, medicineId, medicineId, medicineId],
+      );
 
   MedicineSupply supplyFromRows(
     List<Map<String, Object?>> rows,
